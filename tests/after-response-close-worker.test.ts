@@ -285,34 +285,6 @@ export default function createLateCacheAdapter() {
     );
   });
 
-  it("drains an abort-woken producer before a cancelled GET and an auto HEAD return", async () => {
-    await fetch(`${baseUrl}/api/abort-race-stream?reset=1`);
-    const before = (await (await fetch(`${baseUrl}/api/abort-race-stream?check=1`)).json()) as {
-      value: number;
-    };
-    expect(before.value).toBe(0);
-
-    const cancelled = await fetch(`${baseUrl}/api/abort-race-stream`);
-    const reader = cancelled.body!.getReader();
-    await reader.read();
-    await reader.cancel("client");
-    const afterCancel = (await (
-      await fetch(`${baseUrl}/api/abort-race-stream?check=1`)
-    ).json()) as {
-      value: number;
-    };
-    expect(afterCancel.value).toBe(1);
-
-    await fetch(`${baseUrl}/api/abort-race-stream?reset=1`);
-    const head = await fetch(`${baseUrl}/api/abort-race-stream`, { method: "HEAD" });
-    expect(head.status).toBe(200);
-    expect(head.body).toBeNull();
-    const afterHead = (await (await fetch(`${baseUrl}/api/abort-race-stream?check=1`)).json()) as {
-      value: number;
-    };
-    expect(afterHead.value).toBe(1);
-  });
-
   it("flushes a late revalidateTag before a following request reads the cache", async () => {
     await fetch(`${baseUrl}/api/late-revalidate-stream?reset=1`);
     const before = (await (

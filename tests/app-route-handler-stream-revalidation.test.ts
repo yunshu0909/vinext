@@ -1085,6 +1085,106 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     expect(await inner.get("entry")).toBeNull();
   }, 30_000);
 
+  it("delivers auto HEAD only after both queued cache layers settle", async () => {
+    const harness = makeHarness();
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const cdnGate = deferred();
+    const cancelStarted = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    const inner = installCache(recorded, controls, {
+      cdnGate: cdnGate.promise,
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+
+    let delivered = false;
+    const head = executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                controller.enqueue(encoder.encode("never-sent"));
+              },
+              cancel() {
+                cancelStarted.resolve();
+                revalidateTag("late");
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+      { isAutoHead: true, method: "HEAD" },
+    ).then((response) => {
+      delivered = true;
+      return response;
+    });
+    await cancelStarted.promise;
+    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await turns(4);
+    expect(delivered).toBe(false);
+    dataGate.resolve();
+    await waitForCondition(() => recorded.events.includes("cdn-start:late"), 50);
+    await turns(4);
+    expect(delivered).toBe(false);
+    cdnGate.resolve();
+    const response = await head;
+    expect(response.body).toBeNull();
+    expect(response.status).toBe(200);
+    expect(await inner.get("entry")).toBeNull();
+    expect(recorded.cdnCalls).toEqual([["late"]]);
+  });
+
+  it("keeps async cancel error results independent of cache speed", async () => {
+    const results: boolean[] = [];
+    for (const slowCache of [false, true]) {
+      const harness = makeHarness();
+      const recorded = makeRecorded();
+      const dataGate = deferred();
+      const errorGate = deferred();
+      const controls = new Map([["late", { gate: dataGate.promise }]]);
+      installCache(recorded, controls, {
+        expectedContext: harness.ctx.executionContext,
+      });
+      const raw = await executeOnly(
+        harness,
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>(
+              {
+                start(controller) {
+                  controller.enqueue(encoder.encode("first"));
+                },
+                async cancel() {
+                  revalidateTag("late");
+                  await errorGate.promise;
+                  throw new Error("async cancel failed");
+                },
+              },
+              { highWaterMark: 0 },
+            ),
+          ),
+      );
+      const reader = closeAfterResponseWithBody(raw, harness.ctx).body!.getReader();
+      await reader.read();
+      const outcome = capture(reader.cancel("left"));
+      if (slowCache) {
+        errorGate.resolve();
+        await turns(8);
+        dataGate.resolve();
+      } else {
+        dataGate.resolve();
+        await turns(8);
+        errorGate.resolve();
+      }
+      results.push((await outcome).ok);
+      await turns(6);
+    }
+    expect(results).toEqual([true, true]);
+  });
+
   it("drains a late tag when a cacheable stream falls back at the capture limit", async () => {
     const harness = makeHarness();
     const recorded = makeRecorded();

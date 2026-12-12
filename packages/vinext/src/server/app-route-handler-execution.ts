@@ -189,6 +189,8 @@ function deferRouteHandlerBodyClose(
 
   const reader = response.body.getReader();
   let cancelStarted = false;
+  let cancelFailed = false;
+  let cancelError: unknown;
   let finishPromise: Promise<void> | undefined;
   let resolveGate!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -202,6 +204,10 @@ function deferRouteHandlerBodyClose(
 
   const finish = (): Promise<void> => {
     finishPromise ??= (async () => {
+      // Let a synchronous source-cancel rejection land before this close
+      // decides whether the cancel succeeded. This is a microtask ordering
+      // guarantee, not a timeout or a guessed number of turns.
+      await Promise.resolve();
       try {
         try {
           reader.releaseLock();
@@ -261,24 +267,24 @@ function deferRouteHandlerBodyClose(
   // A cancel is an external promise we must not make request close wait for.
   // The synchronous part of the callback (and anything it queues) is covered
   // by finish(); work added later is drained by this background continuation.
-  const startCancel = (reason: unknown): Promise<unknown> => {
+  const startCancel = (reason: unknown): void => {
     const cancellation = runWithRequestContext(requestContext, () => reader.cancel(reason));
-    const settled = cancellation.then(
-      () => undefined,
+    void cancellation.then(
+      () => drainLate(),
       (error) => {
+        cancelFailed = true;
+        cancelError = error;
         console.error("[vinext] response stream cancel failed:", error);
-        return error;
+        return drainLate();
       },
     );
-    void settled.then(() => drainLate());
-    return settled;
   };
 
   requestContext.afterContext.streamCloseDiscard = () => {
     if (cancelStarted) return finish();
     cancelStarted = true;
     markStarted();
-    void startCancel("response discarded");
+    startCancel("response discarded");
     return finish();
   };
 
@@ -306,14 +312,15 @@ function deferRouteHandlerBodyClose(
       async cancel(reason) {
         if (cancelStarted || finishPromise) {
           cancelStarted = true;
-          return finish();
+          await finish();
+          if (cancelFailed) throw cancelError;
+          return;
         }
         cancelStarted = true;
         markStarted();
-        const cancellation = startCancel(reason);
-        const close = finish();
-        const outcome = await Promise.race([close, cancellation]);
-        if (outcome !== undefined) throw outcome;
+        startCancel(reason);
+        await finish();
+        if (cancelFailed) throw cancelError;
       },
     },
     { highWaterMark: 0 },

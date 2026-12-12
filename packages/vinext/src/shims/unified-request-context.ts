@@ -394,7 +394,17 @@ export function closeAfterResponseWithBody(
     return response;
   }
 
-  const body = deferUntilStreamConsumed(response.body, () => void closeAfterResponse(ctx));
+  const body = deferUntilStreamConsumed(
+    response.body,
+    () => void closeAfterResponse(ctx),
+    undefined,
+    () => {
+      // A consumer cancel reaches closeAfterResponse before the source stream's
+      // cancel. Mark the response as read so close waits for that cancel path
+      // instead of treating it as an undelivered response.
+      ctx.afterContext.streamCloseStarted = true;
+    },
+  );
   const wrapped = new Response(body, {
     status: response.status,
     statusText: response.statusText,

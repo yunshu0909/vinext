@@ -1027,6 +1027,64 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     expect(recorded.afterEntry).toBeNull();
   });
 
+  it("drains a late tag when a cacheable stream falls back on capture timeout", async () => {
+    const harness = makeHarness();
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const cancelStarted = deferred();
+    const afterDone = deferred();
+    const never = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    const inner = installCache(recorded, controls, {
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+
+    const raw = await executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                controller.enqueue(encoder.encode("first"));
+              },
+              async pull() {
+                await never.promise;
+              },
+              async cancel() {
+                cancelStarted.resolve();
+                revalidateTag("late");
+                after(async () => {
+                  recorded.afterRan += 1;
+                  recorded.afterEntry = await inner.get("entry");
+                  afterDone.resolve();
+                });
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+      { handler: { dynamic: "auto", revalidate: 60 }, revalidateSeconds: 60 },
+    );
+
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    const reader = response.body!.getReader();
+    await reader.read();
+    const cancelled = capture(reader.cancel("timeout fallback cancel"));
+    await cancelStarted.promise;
+    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    expect(recorded.afterRan).toBe(0);
+    dataGate.resolve();
+    const outcome = await cancelled;
+    expect(outcome.ok).toBe(true);
+    await closeAfterResponse(harness.ctx);
+    await afterDone.promise;
+    expect(recorded.afterRan).toBe(1);
+    expect(recorded.afterEntry).toBeNull();
+    expect(await inner.get("entry")).toBeNull();
+  }, 30_000);
+
   it("drains a late tag when a cacheable stream falls back at the capture limit", async () => {
     const harness = makeHarness();
     const recorded = makeRecorded();

@@ -10,6 +10,12 @@ import type { ExecutionContextLike } from "vinext/shims/request-context";
 import type { CachedRouteValue } from "vinext/shims/cache-handler";
 import type { NextRequest } from "vinext/shims/server";
 import { _drainPendingRevalidations } from "vinext/shims/cache-request-state";
+import {
+  getRequestContext,
+  releaseFetchDedupeResources,
+  runWithRequestContext,
+  type UnifiedRequestContext,
+} from "vinext/shims/unified-request-context";
 import { runWithRootParamsUsage } from "vinext/shims/root-params";
 import {
   applyCdnResponseHeaders,
@@ -216,6 +222,77 @@ function deferAppRouteHandlerCleanup(response: Response, cleanup: () => Promise<
   return deferred;
 }
 
+function deferStreamedRouteHandlerClose(
+  response: Response,
+  requestContext: UnifiedRequestContext,
+): Response {
+  if (!response.body || isFullyBufferedBody(response)) return response;
+
+  const reader = response.body.getReader();
+  let closed = false;
+  let resolveGate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    resolveGate = resolve;
+  });
+  requestContext.afterContext.streamCloseGate = gate;
+
+  const finish = async () => {
+    if (closed) return;
+    closed = true;
+    try {
+      releaseFetchDedupeResources(requestContext);
+      if (
+        requestContext.pendingRevalidations.size > 0 ||
+        requestContext.pendingCdnTagInvalidations.length > 0
+      ) {
+        try {
+          await runWithRequestContext(requestContext, () =>
+            _drainPendingRevalidations(requestContext),
+          );
+        } catch (error) {
+          console.error("[vinext] cache revalidation failed at response close:", error);
+        }
+      }
+    } finally {
+      resolveGate();
+    }
+  };
+
+  const body = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        try {
+          const result = await runWithRequestContext(requestContext, () => reader.read());
+          if (result.done) {
+            await finish();
+            controller.close();
+          } else {
+            controller.enqueue(result.value);
+          }
+        } catch (error) {
+          await finish();
+          controller.error(error);
+        }
+      },
+      async cancel(reason) {
+        try {
+          await runWithRequestContext(requestContext, () => reader.cancel(reason));
+        } finally {
+          await finish();
+        }
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const deferred = new Response(body, {
+    headers: response.headers,
+    status: response.status,
+    statusText: response.statusText,
+  });
+  copyLinkHeaderProvenance(response.headers, deferred.headers);
+  return deferred;
+}
+
 export function applyDraftModeCachePolicy(response: Response, isDraftMode: boolean): Response {
   if (!isDraftMode) return response;
 
@@ -348,6 +425,7 @@ export function traceAppRouteHandlerExecution<T>(
 async function executeAppRouteHandlerImpl(
   options: ExecuteAppRouteHandlerOptions,
 ): Promise<Response> {
+  const requestContext = getRequestContext();
   const previousHeadersPhase = options.setHeadersAccessPhase("route-handler");
   let cleanupDeferredToBody = false;
   const middlewareMergeOptions = {
@@ -632,7 +710,7 @@ async function executeAppRouteHandlerImpl(
 
     if (!cleanupDeferredToBody) {
       options.clearRequestContext();
-      return finalized;
+      return deferStreamedRouteHandlerClose(finalized, requestContext);
     }
 
     return deferAppRouteHandlerCleanup(finalized, async () => {

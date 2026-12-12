@@ -752,6 +752,53 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     },
   );
 
+  it("keeps a non-streamed response's body, status and headers", async () => {
+    const recorded = makeRecorded();
+    const controls = new Map<string, TagControl>();
+    const harness = makeHarness();
+    installCache(recorded, controls);
+
+    const raw = await executeOnly(harness, () =>
+      Response.json({ ok: true }, { status: 201, headers: { "x-vinext-test": "kept" } }),
+    );
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    expect(response.status).toBe(201);
+    expect(response.headers.get("x-vinext-test")).toBe("kept");
+    expect(await response.json()).toEqual({ ok: true });
+    expect(recorded.afterRan).toBe(0);
+    expect(harness.records).toHaveLength(0);
+  });
+
+  it("closes cleanly when the response is cancelled before any read", async () => {
+    const recorded = makeRecorded();
+    const controls = new Map<string, TagControl>();
+    const afterDone = deferred();
+    const harness = makeHarness();
+    installCache(recorded, controls);
+
+    const raw = await executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              after(() => {
+                recorded.afterRan += 1;
+                afterDone.resolve();
+              });
+              controller.enqueue(encoder.encode("unread"));
+            },
+          }),
+        ),
+    );
+    const cancelled = await capture(raw.body!.cancel("discard"));
+    expect(cancelled.ok).toBe(true);
+    // The entry calls close even when the response is discarded.
+    await closeAfterResponse(harness.ctx);
+    await afterDone.promise;
+    expect(recorded.afterRan).toBe(1);
+  });
+
   it("releases fetch dedupe branches when the source stream ends, before the drain gate", async () => {
     const recorded = makeRecorded();
     const dataGate = deferred();

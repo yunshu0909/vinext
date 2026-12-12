@@ -207,6 +207,7 @@ function deferRouteHandlerBodyClose(
       // queue check. This is a scheduling point, not an error-classification
       // window; work that starts later is handled by drainLate().
       await Promise.resolve();
+      await Promise.resolve();
       try {
         try {
           reader.releaseLock();

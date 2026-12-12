@@ -1149,9 +1149,14 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     },
   );
 
-  it.each([false, true])(
-    "drains work a synchronous cancel wakes in the producer (HEAD=%s)",
-    async (isHead) => {
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])(
+    "drains work a synchronous cancel wakes in the producer (HEAD=%s, race=%s)",
+    async (isHead, useRace) => {
       const harness = makeHarness();
       const recorded = makeRecorded();
       const dataGate = deferred();
@@ -1179,7 +1184,8 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
           const stopped = new Promise<void>((resolve) => {
             controller.signal.addEventListener("abort", () => resolve(), { once: true });
           });
-          void stopped.then(() => {
+          const moreData = deferred();
+          void (useRace ? Promise.race([stopped, moreData.promise]) : stopped).then(() => {
             revalidateTag("late");
             beforeClose = !harness.ctx.afterContext.responseClosed;
           });

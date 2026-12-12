@@ -207,7 +207,15 @@ function deferRouteHandlerBodyClose(
       // before the final queue check. Normal EOF and error paths take no
       // timer. Future I/O work remains outside the close guarantee.
       if (cancelStarted) {
+        // Cancel: the abort listener's finite Promise chain may still be
+        // running. Give the current task a chance to finish registering it.
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      } else {
+        // Normal EOF and error cleanup: let the producer's closing continuation
+        // (for example a `finally` that revalidates after controller.close())
+        // finish before the queue is declared empty. No timer is added here.
+        await Promise.resolve();
+        await Promise.resolve();
       }
       try {
         try {

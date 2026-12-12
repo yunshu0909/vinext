@@ -1640,16 +1640,10 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     const recorded = makeRecorded();
     const controls = new Map<string, TagControl>();
     installCache(recorded, controls);
-    const raw = await executeOnly(harness, () => Response.json({ ok: true }));
-    let closed = false;
-    const closing = closeAfterResponse(harness.ctx).then(() => {
-      closed = true;
-    });
-    await turns(30);
-    const settledEarly = closed;
-    if (!raw.bodyUsed) await raw.body?.cancel();
-    await closing;
-    expect(settledEarly).toBe(true);
+    await executeOnly(harness, () => Response.json({ ok: true }));
+    // Wait for the close promise itself; do not race a scheduler turn count.
+    await closeAfterResponse(harness.ctx);
+    expect(recorded.afterRan).toBe(0);
   });
 
   it("drains a late tag queued by an auto HEAD's discarded source cancel", async () => {
@@ -1854,6 +1848,52 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     await closeAfterResponse(harness.ctx);
     await afterDone.promise;
     expect(recorded.afterRan).toBe(1);
+  });
+
+  it("drains a tag registered in the producer's finally before after()", async () => {
+    const harness = makeHarness();
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const produce = deferred();
+    const afterDone = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    const inner = installCache(recorded, controls, {
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+
+    const raw = await executeOnly(harness, () => {
+      after(async () => {
+        recorded.afterRan += 1;
+        recorded.afterEntry = await inner.get("entry");
+        afterDone.resolve();
+      });
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          async start(controller) {
+            try {
+              controller.enqueue(encoder.encode("first"));
+              await produce.promise;
+              controller.close();
+            } finally {
+              revalidateTag("late");
+            }
+          },
+        }),
+      );
+    });
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    const reader = response.body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
+    produce.resolve();
+    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    expect(recorded.afterRan).toBe(0);
+    dataGate.resolve();
+    const done = await capture(reader.read());
+    expect(done.ok).toBe(true);
+    await afterDone.promise;
+    expect(recorded.afterRan).toBe(1);
+    expect(recorded.afterEntry).toBeNull();
   });
 
   it("releases fetch dedupe branches when the source stream ends, before the drain gate", async () => {

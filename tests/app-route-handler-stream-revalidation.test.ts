@@ -548,11 +548,9 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     const doneA = readerA.read();
     // Close A while B's context is the ambient one and B has a live queue.
     const closeA = runWithRequestContext(harnessB.ctx, () => closeAfterResponse(harnessA.ctx));
-    await waitForCondition(
-      () =>
-        recorded.events.includes("data-start:tagA") && harnessA.ctx.pendingRevalidations.size === 0,
-      50,
-    );
+    await vi.waitFor(() => expect(harnessA.ctx.pendingRevalidations.size).toBe(0), {
+      interval: 2,
+    });
     expect(harnessA.ctx.pendingRevalidations.size).toBe(0);
     expect(harnessB.ctx.pendingRevalidations.size).toBe(1);
     expect(recorded.afterRan).toBe(0);
@@ -1331,6 +1329,35 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     },
   );
 
+  it("logs one rejection for an explicit HEAD source cancel failure", async () => {
+    const harness = makeHarness();
+    const error = new Error("expected HEAD cancel failure");
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    let cancelCount = 0;
+    try {
+      const response = await executeOnly(
+        harness,
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              cancel() {
+                cancelCount += 1;
+                throw error;
+              },
+            }),
+          ),
+        { method: "HEAD", request: new Request("https://example.com", { method: "HEAD" }) },
+      );
+      await closeAfterResponse(harness.ctx);
+      await turns(4);
+      expect(response.body).toBeNull();
+      expect(cancelCount).toBe(1);
+      expect(errorSpy.mock.calls.filter((call) => call.includes(error))).toHaveLength(1);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
   it("waits for an explicit HEAD source cancel before returning", async () => {
     const harness = makeHarness();
     const recorded = makeRecorded();
@@ -2092,6 +2119,9 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
       });
       first.resolve();
       await reportStarted.promise;
+      await vi.waitFor(() => expect(harness.ctx.pendingRevalidations.size).toBe(0), {
+        interval: 2,
+      });
       releaseReport.resolve();
       await summaryDataStarted.promise;
       await turns(3);

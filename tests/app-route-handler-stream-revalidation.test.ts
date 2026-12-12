@@ -1150,13 +1150,15 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
   );
 
   it.each([
-    [false, false],
-    [true, false],
-    [false, true],
-    [true, true],
+    { isHead: false, mode: "direct" },
+    { isHead: true, mode: "direct" },
+    { isHead: false, mode: "plainRace" },
+    { isHead: true, mode: "plainRace" },
+    { isHead: false, mode: "eventRace" },
+    { isHead: true, mode: "eventRace" },
   ])(
-    "drains work a synchronous cancel wakes in the producer (HEAD=%s, race=%s)",
-    async (isHead, useRace) => {
+    "drains work a synchronous cancel wakes in the producer (HEAD=$isHead, mode=$mode)",
+    async ({ isHead, mode }) => {
       const harness = makeHarness();
       const recorded = makeRecorded();
       const dataGate = deferred();
@@ -1185,14 +1187,17 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
             controller.signal.addEventListener("abort", () => resolve(), { once: true });
           });
           const moreData = deferred();
-          const stopOrData = useRace
-            ? Promise.race([
-                stopped.then(() => ({ kind: "stop" as const })),
-                moreData.promise.then(() => ({ kind: "data" as const })),
-              ])
-            : stopped.then(() => ({ kind: "stop" as const }));
+          const stopOrData =
+            mode === "direct"
+              ? stopped.then(() => ({ kind: "stop" as const }))
+              : mode === "plainRace"
+                ? Promise.race([stopped, moreData.promise])
+                : Promise.race([
+                    stopped.then(() => ({ kind: "stop" as const })),
+                    moreData.promise.then(() => ({ kind: "data" as const })),
+                  ]);
           void stopOrData.then((event) => {
-            if (event.kind !== "stop") return;
+            if (mode === "eventRace" && (event as { kind?: string }).kind !== "stop") return;
             revalidateTag("late");
             beforeClose = !harness.ctx.afterContext.responseClosed;
           });

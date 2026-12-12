@@ -202,12 +202,13 @@ function deferRouteHandlerBodyClose(
 
   const finish = (): Promise<void> => {
     finishPromise ??= (async () => {
-      // Let abort/cancel continuations that were already queued when the
-      // source cancel started register their revalidation before the final
-      // queue check. This is a scheduling point, not an error-classification
-      // window; work that starts later is handled by drainLate().
-      await Promise.resolve();
-      await Promise.resolve();
+      // A cancel owns the close through this one shared finishPromise. Let
+      // the current task's finite abort/cancel Promise chain register its work
+      // before the final queue check. Normal EOF and error paths take no
+      // timer. Future I/O work remains outside the close guarantee.
+      if (cancelStarted) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
       try {
         try {
           reader.releaseLock();

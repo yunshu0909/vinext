@@ -229,33 +229,44 @@ function deferStreamedRouteHandlerClose(
   if (!response.body || isFullyBufferedBody(response)) return response;
 
   const reader = response.body.getReader();
-  let closed = false;
+  let cancelStarted = false;
+  let finishPromise: Promise<void> | undefined;
   let resolveGate!: () => void;
   const gate = new Promise<void>((resolve) => {
     resolveGate = resolve;
   });
   requestContext.afterContext.streamCloseGate = gate;
 
-  const finish = async () => {
-    if (closed) return;
-    closed = true;
-    try {
-      releaseFetchDedupeResources(requestContext);
-      if (
-        requestContext.pendingRevalidations.size > 0 ||
-        requestContext.pendingCdnTagInvalidations.length > 0
-      ) {
+  const finish = (): Promise<void> => {
+    finishPromise ??= (async () => {
+      try {
         try {
-          await runWithRequestContext(requestContext, () =>
-            _drainPendingRevalidations(requestContext),
-          );
-        } catch (error) {
-          console.error("[vinext] cache revalidation failed at response close:", error);
+          reader.releaseLock();
+        } catch {
+          // Already released.
         }
+        try {
+          releaseFetchDedupeResources(requestContext);
+        } catch (error) {
+          console.error("[vinext] fetch dedupe cleanup failed at response close:", error);
+        }
+        if (
+          requestContext.pendingRevalidations.size > 0 ||
+          requestContext.pendingCdnTagInvalidations.length > 0
+        ) {
+          try {
+            await runWithRequestContext(requestContext, () =>
+              _drainPendingRevalidations(requestContext),
+            );
+          } catch (error) {
+            console.error("[vinext] cache revalidation failed at response close:", error);
+          }
+        }
+      } finally {
+        resolveGate();
       }
-    } finally {
-      resolveGate();
-    }
+    })();
+    return finishPromise;
   };
 
   const body = new ReadableStream<Uint8Array>(
@@ -263,20 +274,29 @@ function deferStreamedRouteHandlerClose(
       async pull(controller) {
         try {
           const result = await runWithRequestContext(requestContext, () => reader.read());
+          // A cancel owns the close once it starts: the read it interrupts may
+          // settle as done, but the cancel path is still invalidating.
+          if (cancelStarted) return;
           if (result.done) {
             await finish();
-            controller.close();
+            if (!cancelStarted) controller.close();
           } else {
             controller.enqueue(result.value);
           }
         } catch (error) {
+          if (cancelStarted) return;
           await finish();
-          controller.error(error);
+          if (!cancelStarted) controller.error(error);
         }
       },
       async cancel(reason) {
+        cancelStarted = true;
         try {
-          await runWithRequestContext(requestContext, () => reader.cancel(reason));
+          // If EOF already started the close, the source is settled; there is
+          // nothing left to cancel, and cancelling a released reader throws.
+          if (!finishPromise) {
+            await runWithRequestContext(requestContext, () => reader.cancel(reason));
+          }
         } finally {
           await finish();
         }

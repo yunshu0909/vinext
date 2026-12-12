@@ -819,6 +819,116 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     expect(events.indexOf("cancel-settled")).toBeGreaterThan(events.indexOf("release-data"));
   });
 
+  it("preserves an async cancel rejection and still drains before after()", async () => {
+    const harness = makeHarness();
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const cancelStarted = deferred();
+    const permit = deferred();
+    const afterDone = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    const inner = installCache(recorded, controls, {
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+
+    const raw = await executeOnly(harness, () => {
+      after(async () => {
+        recorded.afterRan += 1;
+        recorded.afterEntry = await inner.get("entry");
+        afterDone.resolve();
+      });
+      return new Response(
+        new ReadableStream<Uint8Array>(
+          {
+            start(controller) {
+              controller.enqueue(encoder.encode("first"));
+            },
+            async cancel() {
+              cancelStarted.resolve();
+              await permit.promise;
+              revalidateTag("late");
+              throw new Error("cancel failed");
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+      );
+    });
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    const reader = response.body!.getReader();
+    await reader.read();
+    const cancelled = capture(reader.cancel("left"));
+    await cancelStarted.promise;
+    permit.resolve();
+    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    expect(recorded.afterRan).toBe(0);
+    dataGate.resolve();
+
+    const outcome = await cancelled;
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(String(outcome.error)).toContain("cancel failed");
+    await afterDone.promise;
+    expect(recorded.afterRan).toBe(1);
+    expect(recorded.afterEntry).toBeNull();
+  });
+
+  it("cancels after the drain started without cancelling a released reader", async () => {
+    const harness = makeHarness();
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const producerContinue = deferred();
+    const afterDone = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    const inner = installCache(recorded, controls, {
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+
+    const raw = await executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              async start(controller) {
+                controller.enqueue(encoder.encode("first"));
+                await producerContinue.promise;
+                revalidateTag("late");
+                after(async () => {
+                  recorded.afterRan += 1;
+                  recorded.afterEntry = await inner.get("entry");
+                  afterDone.resolve();
+                });
+                controller.enqueue(encoder.encode("second"));
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+    );
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    const reader = response.body!.getReader();
+    await reader.read();
+    producerContinue.resolve();
+    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await reader.read(); // second
+    const doneRead = capture(reader.read());
+    await waitForCondition(() => harness.ctx.pendingRevalidations.size === 0, 50);
+    const cancelled = capture(reader.cancel("after-drain-start"));
+    await turns(2);
+    expect(recorded.afterRan).toBe(0);
+    dataGate.resolve();
+
+    const [done, cancelOutcome] = await Promise.all([doneRead, cancelled]);
+    expect(done.ok).toBe(true);
+    expect(cancelOutcome.ok).toBe(true);
+    await afterDone.promise;
+    expect(recorded.afterRan).toBe(1);
+    expect(recorded.afterEntry).toBeNull();
+  });
+
   it("keeps a non-streamed response's body, status and headers", async () => {
     const recorded = makeRecorded();
     const controls = new Map<string, TagControl>();

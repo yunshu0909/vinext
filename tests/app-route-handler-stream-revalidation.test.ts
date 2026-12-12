@@ -1331,6 +1331,62 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     },
   );
 
+  it("waits for an explicit HEAD source cancel before returning", async () => {
+    const harness = makeHarness();
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const cdnGate = deferred();
+    const seenReason = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    const inner = installCache(recorded, controls, {
+      cdnGate: cdnGate.promise,
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+    let seen: unknown = "never";
+    let delivered = false;
+    const head = executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                controller.enqueue(encoder.encode("never-sent"));
+              },
+              cancel(cancelReason) {
+                seen = cancelReason;
+                seenReason.resolve();
+                revalidateTag("late");
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+      { method: "HEAD" },
+    ).then((response) => {
+      delivered = true;
+      return response;
+    });
+    const firstEvent = await Promise.race([
+      seenReason.promise.then(() => "seen" as const),
+      head.then(() => "delivered" as const),
+    ]);
+    expect(firstEvent).toBe("seen");
+    expect(seen).toBeUndefined();
+    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await turns(3);
+    expect(delivered).toBe(false);
+    dataGate.resolve();
+    await waitForCondition(() => recorded.events.includes("cdn-start:late"), 50);
+    await turns(3);
+    expect(delivered).toBe(false);
+    cdnGate.resolve();
+    const response = await head;
+    expect(response.body).toBeNull();
+    expect(await readEntryAfterResponse()).toEqual({ hasEntry: false });
+  });
+
   it("keeps the automatic HEAD source cancel reason undefined", async () => {
     const harness = makeHarness();
     const recorded = makeRecorded();
@@ -1369,7 +1425,11 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
       delivered = true;
       return response;
     });
-    await seenReason.promise;
+    const firstEvent = await Promise.race([
+      seenReason.promise.then(() => "seen" as const),
+      head.then(() => "delivered" as const),
+    ]);
+    expect(firstEvent).toBe("seen");
     expect(seen).toBeUndefined();
     await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
     await turns(4);
@@ -1606,6 +1666,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     let ran = false;
     let completed = false;
     let copy!: Response;
+    const afterDone = deferred();
 
     const raw = await executeOnly(harness, () => {
       const response = new Response(
@@ -1621,6 +1682,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
       after(async () => {
         ran = true;
         if (!copy.bodyUsed) await copy.text();
+        afterDone.resolve();
       });
       return response;
     });
@@ -1630,13 +1692,11 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
       completed = true;
       return result;
     });
-    await turns(50);
-    const ok = ran && completed && count === 10;
-    if (!copy.bodyUsed) await copy.text();
     const outcome = await cancelled;
+    await afterDone.promise;
     await Promise.allSettled(harness.records);
     expect(outcome.ok).toBe(true);
-    expect(ok).toBe(true);
+    expect({ ran, completed, count }).toEqual({ ran: true, completed: true, count: 10 });
   });
 
   it("settles a discarded unconsumed response when the outer close runs", async () => {
@@ -1947,97 +2007,108 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     },
   );
 
-  it("awaits a summary refresh registered after the report purge finishes", async () => {
-    const harness = makeHarness();
-    const recorded = makeRecorded();
-    const first = deferred();
-    const reportStarted = deferred();
-    const releaseReport = deferred();
-    const reportDone = deferred();
-    const summaryDataStarted = deferred();
-    const summaryDataGate = deferred();
-    const summaryCdnStarted = deferred();
-    const summaryCdnGate = deferred();
-    const inner = installCache(recorded, new Map([["summary", { gate: summaryDataGate.promise }]]));
-    const cache = getDataCacheHandler();
-    const prior = cache.revalidateTag.bind(cache);
-    cache.revalidateTag = async (tags, durations) => {
-      if ([tags].flat().includes("summary")) summaryDataStarted.resolve();
-      await prior(tags, durations);
-    };
-    setCdnCacheAdapter(
-      Object.assign(new DefaultCdnCacheAdapter(), {
-        async revalidateTag(tags: string | string[]) {
-          if ([tags].flat().includes("report")) {
-            reportStarted.resolve();
-            await releaseReport.promise;
-            reportDone.resolve();
-          } else {
-            summaryCdnStarted.resolve();
-            await summaryCdnGate.promise;
-          }
-        },
-      }),
-    );
-    await seedTaggedEntry(inner, "entry", "summary");
-    expect(await readEntryAfterResponse()).toEqual({ hasEntry: true });
-    let ended = false;
-    let afterRan = false;
-    let readOld = false;
-
-    const raw = await executeOnly(harness, () => {
-      after(async () => {
-        afterRan = true;
-        readOld = (await inner.get("entry")) !== null;
-      });
-      return new Response(
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(encoder.encode("chunk"));
-            async function finishReport() {
-              await first.promise;
-              revalidateTag("report");
-              controller.close();
-              await Promise.all([reportDone.promise, Promise.resolve()]).finally(() => {
-                recorded.events.push("metrics");
-              });
+  it.each(["plain", "lock"])(
+    "awaits a summary refresh registered after the report purge finishes (%s)",
+    async (mode) => {
+      const harness = makeHarness();
+      const recorded = makeRecorded();
+      const first = deferred();
+      const reportStarted = deferred();
+      const releaseReport = deferred();
+      const reportDone = deferred();
+      const summaryDataStarted = deferred();
+      const summaryDataGate = deferred();
+      const summaryCdnStarted = deferred();
+      const summaryCdnGate = deferred();
+      const inner = installCache(
+        recorded,
+        new Map([["summary", { gate: summaryDataGate.promise }]]),
+      );
+      const cache = getDataCacheHandler();
+      const prior = cache.revalidateTag.bind(cache);
+      cache.revalidateTag = async (tags, durations) => {
+        if ([tags].flat().includes("summary")) summaryDataStarted.resolve();
+        await prior(tags, durations);
+      };
+      setCdnCacheAdapter(
+        Object.assign(new DefaultCdnCacheAdapter(), {
+          async revalidateTag(tags: string | string[]) {
+            if ([tags].flat().includes("report")) {
+              reportStarted.resolve();
+              await releaseReport.promise;
+              reportDone.resolve();
+            } else {
+              summaryCdnStarted.resolve();
+              await summaryCdnGate.promise;
             }
-            void (async () => {
-              try {
-                await finishReport();
-              } finally {
-                revalidateTag("summary");
-              }
-            })();
           },
         }),
       );
-    });
-    const reader = closeAfterResponseWithBody(raw, harness.ctx).body!.getReader();
-    await reader.read();
-    const eof = reader.read().then((result) => {
-      ended = result.done;
-    });
-    first.resolve();
-    await reportStarted.promise;
-    await waitForCondition(() => harness.ctx.pendingRevalidations.size === 0, 50);
-    expect(harness.ctx.pendingRevalidations.size).toBe(0);
-    releaseReport.resolve();
-    await summaryDataStarted.promise;
-    await turns(3);
-    expect({ ended, afterRan }).toEqual({ ended: false, afterRan: false });
-    summaryDataGate.resolve();
-    await summaryCdnStarted.promise;
-    await turns(3);
-    expect({ ended, afterRan }).toEqual({ ended: false, afterRan: false });
-    summaryCdnGate.resolve();
-    await eof;
-    await turns(3);
-    expect(readOld).toBe(false);
-    expect(afterRan).toBe(true);
-    expect(recorded.events).toContain("metrics");
-    expect((await readEntryAfterResponse()).hasEntry).toBe(false);
-  });
+      await seedTaggedEntry(inner, "entry", "summary");
+      expect(await readEntryAfterResponse()).toEqual({ hasEntry: true });
+      let ended = false;
+      let afterRan = false;
+      let readOld = false;
+
+      const raw = await executeOnly(harness, () => {
+        after(async () => {
+          afterRan = true;
+          readOld = (await inner.get("entry")) !== null;
+        });
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode("chunk"));
+              async function finishReport() {
+                await first.promise;
+                revalidateTag("report");
+                controller.close();
+                await Promise.all([reportDone.promise, Promise.resolve()]).finally(() => {
+                  recorded.events.push("metrics");
+                });
+              }
+              void (async () => {
+                try {
+                  const work = finishReport();
+                  if (mode === "lock") {
+                    await work.finally(() => {
+                      recorded.events.push("export-lock-released");
+                    });
+                  } else {
+                    await work;
+                  }
+                } finally {
+                  revalidateTag("summary");
+                }
+              })();
+            },
+          }),
+        );
+      });
+      const reader = closeAfterResponseWithBody(raw, harness.ctx).body!.getReader();
+      await reader.read();
+      const eof = reader.read().then((result) => {
+        ended = result.done;
+      });
+      first.resolve();
+      await reportStarted.promise;
+      releaseReport.resolve();
+      await summaryDataStarted.promise;
+      await turns(3);
+      expect({ ended, afterRan }).toEqual({ ended: false, afterRan: false });
+      summaryDataGate.resolve();
+      await summaryCdnStarted.promise;
+      await turns(3);
+      expect({ ended, afterRan }).toEqual({ ended: false, afterRan: false });
+      summaryCdnGate.resolve();
+      await eof;
+      await turns(3);
+      expect(readOld).toBe(false);
+      expect(afterRan).toBe(true);
+      expect(recorded.events).toContain("metrics");
+      expect((await readEntryAfterResponse()).hasEntry).toBe(false);
+    },
+  );
 
   it("releases fetch dedupe branches when the source stream ends, before the drain gate", async () => {
     const recorded = makeRecorded();

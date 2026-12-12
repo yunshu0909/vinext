@@ -95,6 +95,10 @@ export type AfterRequestContext = {
   resolveCompletion: (() => void) | null;
   /** Resolved once the response stream's own close work (drain) is done. */
   streamCloseGate?: Promise<void> | null;
+  /** True once the response body has been read or cancelled. */
+  streamCloseStarted?: boolean;
+  /** Cancels and settles a response the host discarded before delivery. */
+  streamCloseDiscard?: (() => Promise<void>) | null;
   /** One close flow per request; re-entrant callers share it. */
   closePromise?: Promise<void> | null;
   /** Where promise-form `after()` work goes instead of the request's `waitUntil`. */
@@ -318,7 +322,11 @@ export async function closeAfterResponse(ctx: UnifiedRequestContext): Promise<vo
     const gate = state.streamCloseGate;
     if (gate) {
       try {
-        await gate;
+        if (state.streamCloseStarted) {
+          await gate;
+        } else if (state.streamCloseDiscard) {
+          await state.streamCloseDiscard();
+        }
       } catch {
         // The stream close path already reports its own failure.
       }

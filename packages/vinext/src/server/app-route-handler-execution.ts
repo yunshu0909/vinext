@@ -173,60 +173,19 @@ export async function completeAppRouteHandlerResponse(
   return { completed: captured.kind === "captured", response: completed };
 }
 
-function deferAppRouteHandlerCleanup(response: Response, cleanup: () => Promise<void>): Response {
-  if (!response.body) {
-    void cleanup();
-    return response;
-  }
-
-  const reader = response.body.getReader();
-  let cleaned = false;
-  const cleanOnce = async () => {
-    if (cleaned) return;
-    cleaned = true;
-    reader.releaseLock();
-    await cleanup();
-  };
-  const body = new ReadableStream<Uint8Array>(
-    {
-      async pull(controller) {
-        try {
-          const result = await reader.read();
-          if (result.done) {
-            await cleanOnce();
-            controller.close();
-          } else {
-            controller.enqueue(result.value);
-          }
-        } catch (error) {
-          await cleanOnce();
-          controller.error(error);
-        }
-      },
-      async cancel(reason) {
-        try {
-          await reader.cancel(reason);
-        } finally {
-          await cleanOnce();
-        }
-      },
-    },
-    { highWaterMark: 0 },
-  );
-  const deferred = new Response(body, {
-    headers: response.headers,
-    status: response.status,
-    statusText: response.statusText,
-  });
-  copyLinkHeaderProvenance(response.headers, deferred.headers);
-  return deferred;
-}
-
-function deferStreamedRouteHandlerClose(
+function deferRouteHandlerBodyClose(
   response: Response,
   requestContext: UnifiedRequestContext,
+  onFinished?: () => void | Promise<void>,
 ): Response {
-  if (!response.body || isFullyBufferedBody(response)) return response;
+  if (!response.body || isFullyBufferedBody(response)) {
+    if (onFinished) {
+      void Promise.resolve()
+        .then(onFinished)
+        .catch((error) => console.error("[vinext] response close cleanup failed:", error));
+    }
+    return response;
+  }
 
   const reader = response.body.getReader();
   let cancelStarted = false;
@@ -237,13 +196,17 @@ function deferStreamedRouteHandlerClose(
   });
   requestContext.afterContext.streamCloseGate = gate;
 
+  const markStarted = () => {
+    requestContext.afterContext.streamCloseStarted = true;
+  };
+
   const finish = (): Promise<void> => {
     finishPromise ??= (async () => {
       try {
         try {
           reader.releaseLock();
         } catch {
-          // Already released.
+          // A cancel may still be settling; its continuation releases the lock.
         }
         try {
           releaseFetchDedupeResources(requestContext);
@@ -262,6 +225,11 @@ function deferStreamedRouteHandlerClose(
             console.error("[vinext] cache revalidation failed at response close:", error);
           }
         }
+        try {
+          await onFinished?.();
+        } catch (error) {
+          console.error("[vinext] response close cleanup failed:", error);
+        }
       } finally {
         resolveGate();
       }
@@ -269,9 +237,55 @@ function deferStreamedRouteHandlerClose(
     return finishPromise;
   };
 
+  const drainLate = async () => {
+    await finish();
+    if (
+      requestContext.pendingRevalidations.size > 0 ||
+      requestContext.pendingCdnTagInvalidations.length > 0
+    ) {
+      try {
+        await runWithRequestContext(requestContext, () =>
+          _drainPendingRevalidations(requestContext),
+        );
+      } catch (error) {
+        console.error("[vinext] cache revalidation failed after cancel:", error);
+      }
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Already released.
+    }
+  };
+
+  // A cancel is an external promise we must not make request close wait for.
+  // The synchronous part of the callback (and anything it queues) is covered
+  // by finish(); work added later is drained by this background continuation.
+  const startCancel = (reason: unknown): Promise<unknown> => {
+    const cancellation = runWithRequestContext(requestContext, () => reader.cancel(reason));
+    const settled = cancellation.then(
+      () => undefined,
+      (error) => {
+        console.error("[vinext] response stream cancel failed:", error);
+        return error;
+      },
+    );
+    void settled.then(() => drainLate());
+    return settled;
+  };
+
+  requestContext.afterContext.streamCloseDiscard = () => {
+    if (cancelStarted) return finish();
+    cancelStarted = true;
+    markStarted();
+    void startCancel("response discarded");
+    return finish();
+  };
+
   const body = new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
+        markStarted();
         try {
           const result = await runWithRequestContext(requestContext, () => reader.read());
           // A cancel owns the close once it starts: the read it interrupts may
@@ -290,16 +304,16 @@ function deferStreamedRouteHandlerClose(
         }
       },
       async cancel(reason) {
-        cancelStarted = true;
-        try {
-          // If EOF already started the close, the source is settled; there is
-          // nothing left to cancel, and cancelling a released reader throws.
-          if (!finishPromise) {
-            await runWithRequestContext(requestContext, () => reader.cancel(reason));
-          }
-        } finally {
-          await finish();
+        if (cancelStarted || finishPromise) {
+          cancelStarted = true;
+          return finish();
         }
+        cancelStarted = true;
+        markStarted();
+        const cancellation = startCancel(reason);
+        const close = finish();
+        const outcome = await Promise.race([close, cancellation]);
+        if (outcome !== undefined) throw outcome;
       },
     },
     { highWaterMark: 0 },
@@ -707,6 +721,12 @@ async function executeAppRouteHandlerImpl(
           pendingCookies,
           draftCookie,
           isHead: options.isAutoHead,
+          discardBody(body) {
+            const discarded = deferRouteHandlerBodyClose(new Response(body), requestContext);
+            void discarded.body?.cancel("auto HEAD").catch((error) => {
+              console.error("[vinext] auto HEAD body cleanup failed:", error);
+            });
+          },
         }),
         options.middlewareContext,
         middlewareMergeOptions,
@@ -730,17 +750,13 @@ async function executeAppRouteHandlerImpl(
 
     if (!cleanupDeferredToBody) {
       options.clearRequestContext();
-      return deferStreamedRouteHandlerClose(finalized, requestContext);
+      return deferRouteHandlerBodyClose(finalized, requestContext);
     }
 
-    return deferAppRouteHandlerCleanup(finalized, async () => {
-      try {
-        await _drainPendingRevalidations();
-        options.consumeDynamicUsage();
-      } finally {
-        options.clearRequestContext();
-        options.setHeadersAccessPhase(previousHeadersPhase);
-      }
+    return deferRouteHandlerBodyClose(finalized, requestContext, async () => {
+      options.consumeDynamicUsage();
+      options.clearRequestContext();
+      options.setHeadersAccessPhase(previousHeadersPhase);
     });
   } catch (error) {
     const pendingCookies = options.getAndClearPendingCookies();

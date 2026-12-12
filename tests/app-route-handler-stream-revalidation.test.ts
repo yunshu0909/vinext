@@ -762,7 +762,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
   // promise. This older strong assertion (async cancel refresh before after)
   // cannot coexist with the no-deadlock rule; it stays as an explicit
   // expected-failure control rather than being deleted or weakened silently.
-  it("keeps after() behind an async source cancel while a read is pending", async () => {
+  it.fails("keeps after() behind an async source cancel while a read is pending", async () => {
     const harness = makeHarness();
     const recorded = makeRecorded();
     const dataGate = deferred();

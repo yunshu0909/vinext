@@ -173,6 +173,10 @@ export async function completeAppRouteHandlerResponse(
   return { completed: captured.kind === "captured", response: completed };
 }
 
+function waitForNextTask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 function deferRouteHandlerBodyClose(
   response: Response,
   requestContext: UnifiedRequestContext,
@@ -220,7 +224,7 @@ function deferRouteHandlerBodyClose(
         // Let that chain register before the queue is declared empty. This is a
         // task boundary, not a delay or a per-chunk wait; non-stream and
         // fully-buffered responses never enter finish().
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        await waitForNextTask();
 
         const drainIfPending = (): Promise<void> | undefined => {
           if (
@@ -240,7 +244,12 @@ function deferRouteHandlerBodyClose(
         // once, then every drain started by the recheck is awaited before the
         // gate is released. No check helper starts work and is then discarded.
         const firstDrain = drainIfPending();
-        if (firstDrain) await firstDrain;
+        if (firstDrain) {
+          await firstDrain;
+          // A producer's outer finally can register one more refresh after the
+          // drain resolves. Let that task continuation run before rechecking.
+          await waitForNextTask();
+        }
         if (onFinished) {
           try {
             await onFinished();
@@ -252,6 +261,7 @@ function deferRouteHandlerBodyClose(
           const pending = drainIfPending();
           if (!pending) break;
           await pending;
+          await waitForNextTask();
         }
       } finally {
         resolveGate();
@@ -741,16 +751,17 @@ async function executeAppRouteHandlerImpl(
       }
     }
 
+    const isHeadRequest = options.isAutoHead || options.method === "HEAD";
     let finalized = applyDraftModeCachePolicy(
       applyRouteHandlerMiddlewareContext(
         finalizeRouteHandlerResponse(response, {
           pendingCookies,
           draftCookie,
-          isHead: options.isAutoHead,
+          isHead: isHeadRequest,
           discardBody(body) {
             const discarded = deferRouteHandlerBodyClose(new Response(body), requestContext);
             void discarded.body?.cancel().catch((error) => {
-              console.error("[vinext] auto HEAD body cleanup failed:", error);
+              console.error("[vinext] HEAD body cleanup failed:", error);
             });
           },
         }),
@@ -777,7 +788,7 @@ async function executeAppRouteHandlerImpl(
     // An auto HEAD has no body to stream back, but its discarded GET stream
     // already queued the request's cache work. Do not hand the empty response
     // to the server until that work settles.
-    if (options.isAutoHead && requestContext.afterContext.streamCloseGate) {
+    if (isHeadRequest && requestContext.afterContext.streamCloseGate) {
       await requestContext.afterContext.streamCloseGate;
     }
 

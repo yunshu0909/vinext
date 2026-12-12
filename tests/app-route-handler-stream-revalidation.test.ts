@@ -752,6 +752,73 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     },
   );
 
+  it("keeps after() behind an async source cancel while a read is pending", async () => {
+    const harness = makeHarness();
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const pullStarted = deferred();
+    const cancelStarted = deferred();
+    const permit = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    const inner = installCache(recorded, controls, {
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+    const events: string[] = [];
+
+    const raw = await executeOnly(harness, () => {
+      after(async () => {
+        events.push((await inner.get("entry")) ? "after:stale" : "after:fresh");
+      });
+      return new Response(
+        new ReadableStream<Uint8Array>(
+          {
+            start(controller) {
+              controller.enqueue(encoder.encode("first"));
+            },
+            async pull() {
+              pullStarted.resolve();
+              await permit.promise;
+            },
+            async cancel() {
+              events.push("cancel-start");
+              cancelStarted.resolve();
+              await permit.promise;
+              events.push("invalidate");
+              revalidateTag("late");
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+      );
+    });
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    const reader = response.body!.getReader();
+    await reader.read();
+
+    // A read is pending when the consumer cancels; the source cancel then
+    // invalidates asynchronously, after both pending continuations resume.
+    const pending = capture(reader.read());
+    await pullStarted.promise;
+    const cancelled = capture(reader.cancel("left")).then((result) => {
+      events.push("cancel-settled");
+      return result;
+    });
+    await cancelStarted.promise;
+    await turns(4);
+    permit.resolve();
+    await waitForCondition(() => events.includes("invalidate"), 50);
+    await turns(4);
+    events.push("release-data");
+    dataGate.resolve();
+    await Promise.all([cancelled, pending]);
+    await Promise.allSettled(harness.records);
+    await turns(5);
+
+    expect(events).toContain("after:fresh");
+    expect(events.indexOf("cancel-settled")).toBeGreaterThan(events.indexOf("release-data"));
+  });
+
   it("keeps a non-streamed response's body, status and headers", async () => {
     const recorded = makeRecorded();
     const controls = new Map<string, TagControl>();

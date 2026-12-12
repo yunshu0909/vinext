@@ -758,77 +758,6 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     },
   );
 
-  // A1 boundary: request close must not wait for an arbitrary source-cancel
-  // promise. This older strong assertion (async cancel refresh before after)
-  // cannot coexist with the no-deadlock rule; it stays as an explicit
-  // expected-failure control rather than being deleted or weakened silently.
-  it.fails("keeps after() behind an async source cancel while a read is pending", async () => {
-    const harness = makeHarness();
-    const recorded = makeRecorded();
-    const dataGate = deferred();
-    const pullStarted = deferred();
-    const cancelStarted = deferred();
-    const permit = deferred();
-    const controls = new Map([["late", { gate: dataGate.promise }]]);
-    const inner = installCache(recorded, controls, {
-      expectedContext: harness.ctx.executionContext,
-    });
-    await seedTaggedEntry(inner, "entry", "late");
-    const events: string[] = [];
-
-    const raw = await executeOnly(harness, () => {
-      after(async () => {
-        events.push((await inner.get("entry")) ? "after:stale" : "after:fresh");
-      });
-      return new Response(
-        new ReadableStream<Uint8Array>(
-          {
-            start(controller) {
-              controller.enqueue(encoder.encode("first"));
-            },
-            async pull() {
-              pullStarted.resolve();
-              await permit.promise;
-            },
-            async cancel() {
-              events.push("cancel-start");
-              cancelStarted.resolve();
-              await permit.promise;
-              events.push("invalidate");
-              revalidateTag("late");
-            },
-          },
-          { highWaterMark: 0 },
-        ),
-      );
-    });
-    const response = closeAfterResponseWithBody(raw, harness.ctx);
-    const reader = response.body!.getReader();
-    await reader.read();
-
-    // A read is pending when the consumer cancels; the source cancel then
-    // invalidates asynchronously, after both pending continuations resume.
-    const pending = capture(reader.read());
-    await pullStarted.promise;
-    const cancelled = capture(reader.cancel("left")).then((result) => {
-      events.push("cancel-settled");
-      return result;
-    });
-    await cancelStarted.promise;
-    await turns(4);
-    permit.resolve();
-    await waitForCondition(() => events.includes("invalidate"), 50);
-    await turns(4);
-    events.push("release-data");
-    dataGate.resolve();
-    await Promise.all([cancelled, pending]);
-    await Promise.allSettled(harness.records);
-    await turns(5);
-
-    expect(events).toContain("after:fresh");
-    expect(events.indexOf("cancel-settled")).toBeGreaterThan(events.indexOf("release-data"));
-  });
-
   it("logs an async source cancel rejection and drains it after the A1 close", async () => {
     const harness = makeHarness();
     const recorded = makeRecorded();
@@ -883,6 +812,161 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     // A1 boundary: after() may have run before the async cancel refreshed the
     // tag, so afterEntry is not asserted fresh. The late work itself must still
     // finish and leave the cache invalidated.
+    await waitForCondition(() => recorded.events.includes("data-end:late"), 50);
+    expect(await inner.get("entry")).toBeNull();
+  });
+
+  it("settles cancel only after the refresh queued at cancel time", async () => {
+    const harness = makeHarness();
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    const inner = installCache(recorded, controls, {
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+
+    const raw = await executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                controller.enqueue(encoder.encode("first"));
+              },
+              cancel() {
+                revalidateTag("late");
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+    );
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    const reader = response.body!.getReader();
+    await reader.read();
+    let settled = false;
+    const cancelled = capture(reader.cancel("client gone")).then((result) => {
+      settled = true;
+      return result;
+    });
+    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await turns(20);
+    expect(settled).toBe(false);
+    dataGate.resolve();
+    const outcome = await cancelled;
+    expect(outcome.ok).toBe(true);
+    expect(await inner.get("entry")).toBeNull();
+  });
+
+  it("passes the original cancel reason before the first read", async () => {
+    const harness = makeHarness();
+    const recorded = makeRecorded();
+    const controls = new Map<string, TagControl>();
+    const inner = installCache(recorded, controls, {
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+    const reason = new Error("client aborted before the first read");
+    let seenReason: unknown;
+
+    const raw = await executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                controller.enqueue(encoder.encode("first"));
+              },
+              cancel(cancelReason) {
+                seenReason = cancelReason;
+                if (cancelReason === reason) revalidateTag("late");
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+    );
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    const outcome = await capture(response.body!.cancel(reason));
+    expect(outcome.ok).toBe(true);
+    expect(seenReason).toBe(reason);
+    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    expect(await inner.get("entry")).toBeNull();
+  });
+
+  it("rejects a synchronous source cancel error with no refresh queued", async () => {
+    const harness = makeHarness();
+    const recorded = makeRecorded();
+    const controls = new Map<string, TagControl>();
+    installCache(recorded, controls);
+    const raw = await executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                controller.enqueue(encoder.encode("first"));
+              },
+              cancel() {
+                throw new Error("sync cancel failed");
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+    );
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    const reader = response.body!.getReader();
+    await reader.read();
+    const outcome = await capture(reader.cancel("left"));
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(String(outcome.error)).toContain("sync cancel failed");
+  });
+
+  it("lets an async cancel refresh finish after close without losing it", async () => {
+    const harness = makeHarness();
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const cancelStarted = deferred();
+    const permit = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    const inner = installCache(recorded, controls, {
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+
+    const raw = await executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                controller.enqueue(encoder.encode("first"));
+              },
+              async cancel() {
+                cancelStarted.resolve();
+                await permit.promise;
+                revalidateTag("late");
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+    );
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    const reader = response.body!.getReader();
+    await reader.read();
+    const cancelled = capture(reader.cancel("async future work"));
+    await cancelStarted.promise;
+    const early = await cancelled;
+    expect(early.ok).toBe(true);
+    permit.resolve();
+    dataGate.resolve();
     await waitForCondition(() => recorded.events.includes("data-end:late"), 50);
     expect(await inner.get("entry")).toBeNull();
   });

@@ -1154,6 +1154,86 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     },
   );
 
+  it("keeps the automatic HEAD source cancel reason undefined", async () => {
+    const harness = makeHarness();
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const cdnGate = deferred();
+    const seenReason = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    installCache(recorded, controls, {
+      cdnGate: cdnGate.promise,
+      expectedContext: harness.ctx.executionContext,
+    });
+    let seen: unknown = "never";
+    const head = executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                controller.enqueue(encoder.encode("never-sent"));
+              },
+              cancel(cancelReason) {
+                seen = cancelReason;
+                seenReason.resolve();
+                if (cancelReason == null) revalidateTag("late");
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        ),
+      { isAutoHead: true, method: "HEAD" },
+    );
+    await seenReason.promise;
+    expect(seen).toBeUndefined();
+    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    dataGate.resolve();
+    await waitForCondition(() => recorded.events.includes("cdn-start:late"), 50);
+    cdnGate.resolve();
+    const response = await head;
+    expect(response.body).toBeNull();
+    expect(await readEntryAfterResponse()).toEqual({ hasEntry: false });
+  });
+
+  it.each([new Error("clone cancel failed"), undefined, 0])(
+    "propagates a source cancel error through a preview clone (%p)",
+    async (value) => {
+      const harness = makeHarness();
+      const recorded = makeRecorded();
+      const controls = new Map<string, TagControl>();
+      installCache(recorded, controls);
+      let copy!: Response;
+      const raw = await executeOnly(harness, () => {
+        const response = new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                controller.enqueue(encoder.encode("first"));
+              },
+              cancel() {
+                throw value;
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+        );
+        copy = response.clone();
+        return response;
+      });
+      const copyReader = copy.body!.getReader();
+      await copyReader.read();
+      const copyCancel = capture(copyReader.cancel("preview"));
+      const reader = closeAfterResponseWithBody(raw, harness.ctx).body!.getReader();
+      await reader.read();
+      const mainCancel = capture(reader.cancel("main"));
+      const [copyOutcome, mainOutcome] = await Promise.all([copyCancel, mainCancel]);
+      expect(copyOutcome).toEqual({ ok: false, error: value });
+      expect(mainOutcome).toEqual({ ok: false, error: value });
+    },
+  );
+
   it("delivers auto HEAD only after both queued cache layers settle", async () => {
     const harness = makeHarness();
     const recorded = makeRecorded();

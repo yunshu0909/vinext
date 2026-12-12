@@ -320,15 +320,16 @@ function deferRouteHandlerBodyClose(
         markStarted();
         startCancel(reason);
         // Classify an error observable at the cancel start, before any cache
-        // work can delay the decision. A ReadableStream reports a synchronous
-        // cancel callback throw after two microtask turns in Node/workerd; this
-        // window does not depend on cache speed. Later rejections are logged by
-        // startCancel and never change the cancel result.
+        // work can delay the decision. This fixed cancellation-notification
+        // window is validated by the sync-rejection tests and does not depend
+        // on cache speed. Later rejections are logged by startCancel and never
+        // change the cancel result.
         await Promise.resolve();
         await Promise.resolve();
-        const immediateError = cancelFailed ? cancelError : undefined;
+        const immediateFailed = cancelFailed;
+        const immediateError = cancelError;
         await finish();
-        if (immediateError) throw immediateError;
+        if (immediateFailed) throw immediateError;
       },
     },
     { highWaterMark: 0 },

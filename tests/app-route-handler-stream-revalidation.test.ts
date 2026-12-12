@@ -65,12 +65,8 @@ async function turns(count = 6): Promise<void> {
   }
 }
 
-async function waitForCondition(predicate: () => boolean, maxTurns: number): Promise<boolean> {
-  for (let i = 0; i < maxTurns; i++) {
-    if (predicate()) return true;
-    await turns(1);
-  }
-  return predicate();
+async function waitForCondition(predicate: () => boolean): Promise<void> {
+  await vi.waitFor(() => expect(predicate()).toBe(true), { interval: 2 });
 }
 
 type TagControl = {
@@ -321,7 +317,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     recorded.events.push("first-read");
     expect(new TextDecoder().decode(first.value)).toBe("first");
     producerContinue.resolve();
-    await waitForCondition(() => recorded.dataCalls.length === 1, 50);
+    await waitForCondition(() => recorded.dataCalls.length === 1);
 
     expect(new TextDecoder().decode((await reader.read()).value)).toBe("second");
     let doneSettled = false;
@@ -338,7 +334,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     expect(await inner.get("entry")).not.toBeNull();
 
     dataGate.resolve();
-    await waitForCondition(() => recorded.events.includes("cdn-start:late"), 50);
+    await waitForCondition(() => recorded.events.includes("cdn-start:late"));
     // ...data invalidation ended, but the CDN purge and after() are still held.
     expect(await inner.get("entry")).toBeNull();
     expect(recorded.afterRan).toBe(0);
@@ -400,9 +396,9 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
         }),
       );
     });
-    await waitForCondition(() => recorded.dataCalls.length === 1, 50);
+    await waitForCondition(() => recorded.dataCalls.length === 1);
     dataGate.resolve();
-    await waitForCondition(() => recorded.events.includes("cdn-start:late"), 50);
+    await waitForCondition(() => recorded.events.includes("cdn-start:late"));
     cdnGate.resolve();
     const raw = await pending;
     expect(await inner.get("entry")).toBeNull();
@@ -533,12 +529,12 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     const readerA = responseA.body!.getReader();
     await readerA.read();
     continueA.resolve();
-    await waitForCondition(() => recorded.dataCalls.includes("tagA"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("tagA"));
 
     const readerB = responseB.body!.getReader();
     await readerB.read();
     continueB.resolve();
-    await waitForCondition(() => recorded.dataCalls.includes("tagB"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("tagB"));
     expect(harnessA.ctx.pendingRevalidations.size).toBe(1);
     expect(harnessB.ctx.pendingRevalidations.size).toBe(1);
 
@@ -556,7 +552,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     expect(recorded.afterRan).toBe(0);
 
     gateA.resolve();
-    await waitForCondition(() => recorded.events.includes("cdn-start:A:tagA"), 50);
+    await waitForCondition(() => recorded.events.includes("cdn-start:A:tagA"));
     cdnGateA.resolve();
     await doneA;
     await closeA;
@@ -571,7 +567,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     expect(harnessB.ctx.pendingRevalidations.size).toBe(1);
     cdnPhase = "B";
     gateB.resolve();
-    await waitForCondition(() => recorded.events.includes("cdn-start:B:tagB"), 50);
+    await waitForCondition(() => recorded.events.includes("cdn-start:B:tagB"));
     cdnGateB.resolve();
     await readerB.read();
     await readerB.read();
@@ -615,7 +611,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     producerContinue.resolve();
     await reader.read();
     const doneRead = reader.read();
-    await waitForCondition(() => harness.ctx.pendingRevalidations.size === 0, 50);
+    await waitForCondition(() => harness.ctx.pendingRevalidations.size === 0);
 
     // responseClosed is still false: a callback registered now is queued.
     await runWithRequestContext(harness.ctx, () => {
@@ -735,12 +731,12 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
         mode === "cancel" ? capture(reader.cancel("client gone")) : capture(reader.read());
       if (mode === "error") producerContinue.resolve();
 
-      await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+      await waitForCondition(() => recorded.dataCalls.includes("late"));
       await turns(2);
       expect(recorded.afterRan).toBe(0);
 
       dataGate.resolve();
-      await waitForCondition(() => recorded.events.includes("cdn-start:late"), 50);
+      await waitForCondition(() => recorded.events.includes("cdn-start:late"));
       expect(recorded.afterRan).toBe(0);
       cdnGate.resolve();
 
@@ -802,7 +798,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     const cancelled = capture(reader.cancel("left"));
     await cancelStarted.promise;
     permit.resolve();
-    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("late"));
     dataGate.resolve();
 
     const outcome = await cancelled;
@@ -848,7 +844,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
       settled = true;
       return result;
     });
-    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("late"));
     await turns(20);
     expect(settled).toBe(false);
     dataGate.resolve();
@@ -890,7 +886,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     const outcome = await capture(response.body!.cancel(reason));
     expect(outcome.ok).toBe(true);
     expect(seenReason).toBe(reason);
-    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("late"));
     expect(await inner.get("entry")).toBeNull();
   });
 
@@ -964,7 +960,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     dataGate.resolve();
     const outcome = await cancelled;
     expect(outcome.ok).toBe(true);
-    await waitForCondition(() => recorded.events.includes("data-end:late"), 50);
+    await waitForCondition(() => recorded.events.includes("data-end:late"));
     expect(await inner.get("entry")).toBeNull();
   });
 
@@ -1007,10 +1003,10 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     const reader = response.body!.getReader();
     await reader.read();
     producerContinue.resolve();
-    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("late"));
     await reader.read(); // second
     const doneRead = capture(reader.read());
-    await waitForCondition(() => harness.ctx.pendingRevalidations.size === 0, 50);
+    await waitForCondition(() => harness.ctx.pendingRevalidations.size === 0);
     const cancelled = capture(reader.cancel("after-drain-start"));
     await turns(2);
     expect(recorded.afterRan).toBe(0);
@@ -1070,7 +1066,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     await reader.read();
     const cancelled = capture(reader.cancel("timeout fallback cancel"));
     await cancelStarted.promise;
-    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("late"));
     expect(recorded.afterRan).toBe(0);
     dataGate.resolve();
     const outcome = await cancelled;
@@ -1401,11 +1397,11 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     ]);
     expect(firstEvent).toBe("seen");
     expect(seen).toBeUndefined();
-    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("late"));
     await turns(3);
     expect(delivered).toBe(false);
     dataGate.resolve();
-    await waitForCondition(() => recorded.events.includes("cdn-start:late"), 50);
+    await waitForCondition(() => recorded.events.includes("cdn-start:late"));
     await turns(3);
     expect(delivered).toBe(false);
     cdnGate.resolve();
@@ -1458,11 +1454,11 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     ]);
     expect(firstEvent).toBe("seen");
     expect(seen).toBeUndefined();
-    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("late"));
     await turns(4);
     expect(delivered).toBe(false);
     dataGate.resolve();
-    await waitForCondition(() => recorded.events.includes("cdn-start:late"), 50);
+    await waitForCondition(() => recorded.events.includes("cdn-start:late"));
     await turns(4);
     expect(delivered).toBe(false);
     cdnGate.resolve();
@@ -1559,11 +1555,11 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
       return response;
     });
     await cancelStarted.promise;
-    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("late"));
     await turns(4);
     expect(delivered).toBe(false);
     dataGate.resolve();
-    await waitForCondition(() => recorded.events.includes("cdn-start:late"), 50);
+    await waitForCondition(() => recorded.events.includes("cdn-start:late"));
     await turns(4);
     expect(delivered).toBe(false);
     cdnGate.resolve();
@@ -1669,7 +1665,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     const reader = response.body!.getReader();
     await reader.read();
     const cancelled = capture(reader.cancel("client stops the download"));
-    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("late"));
     expect(recorded.afterRan).toBe(0);
     dataGate.resolve();
     const outcome = await cancelled;
@@ -1774,7 +1770,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
       { isAutoHead: true, method: "HEAD" },
     );
     await cancelStarted.promise;
-    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("late"));
     const close = closeAfterResponse(harness.ctx);
     await turns(2);
     expect(recorded.afterRan).toBe(0);
@@ -1833,7 +1829,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     });
     void cancelled;
     await cancelStarted.promise;
-    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("late"));
     expect(settled).toBe(false);
     dataGate.resolve();
     await closeAfterResponse(harness.ctx);
@@ -1883,7 +1879,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     await reader.read();
     const cancelled = capture(reader.cancel("left"));
     await cancelStarted.promise;
-    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("late"));
     dataGate.resolve();
 
     const outcome = await cancelled;
@@ -2187,7 +2183,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     const reader = response.body!.getReader();
     await reader.read();
     producerContinue.resolve();
-    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await waitForCondition(() => recorded.dataCalls.includes("late"));
     await reader.read(); // second
     const done = reader.read();
     await turns(2);
@@ -2285,7 +2281,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
       const reader = response.body!.getReader();
       await reader.read();
       producerContinue.resolve();
-      await waitForCondition(() => recorded.dataCalls.includes("bad"), 50);
+      await waitForCondition(() => recorded.dataCalls.includes("bad"));
       await reader.read(); // second
       const done = reader.read();
       dataGate.resolve();
@@ -2347,7 +2343,6 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
       producerContinue.resolve();
       await waitForCondition(
         () => recorded.dataCalls.includes("good") && recorded.dataCalls.includes("bad"),
-        50,
       );
       await reader.read(); // second
       const done = reader.read();

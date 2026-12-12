@@ -319,8 +319,16 @@ function deferRouteHandlerBodyClose(
         cancelStarted = true;
         markStarted();
         startCancel(reason);
+        // Classify an error observable at the cancel start, before any cache
+        // work can delay the decision. A ReadableStream reports a synchronous
+        // cancel callback throw after two microtask turns in Node/workerd; this
+        // window does not depend on cache speed. Later rejections are logged by
+        // startCancel and never change the cancel result.
+        await Promise.resolve();
+        await Promise.resolve();
+        const immediateError = cancelFailed ? cancelError : undefined;
         await finish();
-        if (cancelFailed) throw cancelError;
+        if (immediateError) throw immediateError;
       },
     },
     { highWaterMark: 0 },
@@ -753,6 +761,13 @@ async function executeAppRouteHandlerImpl(
         statusText: finalized.statusText,
       });
       copyLinkHeaderProvenance(response.headers, finalized.headers);
+    }
+
+    // An auto HEAD has no body to stream back, but its discarded GET stream
+    // already queued the request's cache work. Do not hand the empty response
+    // to the server until that work settles.
+    if (options.isAutoHead && requestContext.afterContext.streamCloseGate) {
+      await requestContext.afterContext.streamCloseGate;
     }
 
     if (!cleanupDeferredToBody) {

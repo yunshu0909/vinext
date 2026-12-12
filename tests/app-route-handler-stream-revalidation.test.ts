@@ -1313,7 +1313,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     });
     await seedTaggedEntry(inner, "entry", "late");
 
-    const raw = await executeOnly(
+    const head = executeOnly(
       harness,
       () =>
         new Response(
@@ -1337,13 +1337,14 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
         ),
       { isAutoHead: true, method: "HEAD" },
     );
-    expect(raw.body).toBeNull();
     await cancelStarted.promise;
     await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
     const close = closeAfterResponse(harness.ctx);
     await turns(2);
     expect(recorded.afterRan).toBe(0);
     dataGate.resolve();
+    const raw = await head;
+    expect(raw.body).toBeNull();
     await close;
     await afterDone.promise;
     expect(recorded.afterEntry).toBeNull();

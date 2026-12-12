@@ -758,7 +758,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     },
   );
 
-  it("logs an async source cancel rejection and drains it after the A1 close", async () => {
+  it("propagates an async source cancel rejection after the close drain", async () => {
     const harness = makeHarness();
     const recorded = makeRecorded();
     const dataGate = deferred();
@@ -804,15 +804,10 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     dataGate.resolve();
 
     const outcome = await cancelled;
-    // A1: request close does not wait for the source cancel promise, so its
-    // asynchronous rejection is logged, not rethrown through reader.cancel.
-    expect(outcome.ok).toBe(true);
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(String(outcome.error)).toContain("cancel failed");
     await afterDone.promise;
     expect(recorded.afterRan).toBe(1);
-    // A1 boundary: after() may have run before the async cancel refreshed the
-    // tag, so afterEntry is not asserted fresh. The late work itself must still
-    // finish and leave the cache invalidated.
-    await waitForCondition(() => recorded.events.includes("data-end:late"), 50);
     expect(await inner.get("entry")).toBeNull();
   });
 
@@ -963,10 +958,10 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     await reader.read();
     const cancelled = capture(reader.cancel("async future work"));
     await cancelStarted.promise;
-    const early = await cancelled;
-    expect(early.ok).toBe(true);
     permit.resolve();
     dataGate.resolve();
+    const outcome = await cancelled;
+    expect(outcome.ok).toBe(true);
     await waitForCondition(() => recorded.events.includes("data-end:late"), 50);
     expect(await inner.get("entry")).toBeNull();
   });
@@ -1161,11 +1156,14 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     const cdnGate = deferred();
     const seenReason = deferred();
     const controls = new Map([["late", { gate: dataGate.promise }]]);
-    installCache(recorded, controls, {
+    const inner = installCache(recorded, controls, {
       cdnGate: cdnGate.promise,
       expectedContext: harness.ctx.executionContext,
     });
+    await seedTaggedEntry(inner, "entry", "late");
+    expect(await inner.get("entry")).not.toBeNull();
     let seen: unknown = "never";
+    let delivered = false;
     const head = executeOnly(
       harness,
       () =>
@@ -1185,25 +1183,42 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
           ),
         ),
       { isAutoHead: true, method: "HEAD" },
-    );
+    ).then((response) => {
+      delivered = true;
+      return response;
+    });
     await seenReason.promise;
     expect(seen).toBeUndefined();
     await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await turns(4);
+    expect(delivered).toBe(false);
     dataGate.resolve();
     await waitForCondition(() => recorded.events.includes("cdn-start:late"), 50);
+    await turns(4);
+    expect(delivered).toBe(false);
     cdnGate.resolve();
     const response = await head;
     expect(response.body).toBeNull();
     expect(await readEntryAfterResponse()).toEqual({ hasEntry: false });
   });
 
-  it.each([new Error("clone cancel failed"), undefined, 0])(
+  it.each([
+    { value: new Error("clone cancel failed"), refresh: false },
+    { value: undefined, refresh: false },
+    { value: 0, refresh: false },
+    { value: new Error("clone cancel failed"), refresh: true },
+    { value: undefined, refresh: true },
+    { value: 0, refresh: true },
+  ])(
     "propagates a source cancel error through a preview clone (%p)",
-    async (value) => {
+    async ({ value, refresh }) => {
       const harness = makeHarness();
       const recorded = makeRecorded();
       const controls = new Map<string, TagControl>();
-      installCache(recorded, controls);
+      const inner = installCache(recorded, controls, {
+        expectedContext: harness.ctx.executionContext,
+      });
+      await seedTaggedEntry(inner, "entry", "late");
       let copy!: Response;
       const raw = await executeOnly(harness, () => {
         const response = new Response(
@@ -1213,6 +1228,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
                 controller.enqueue(encoder.encode("first"));
               },
               cancel() {
+                if (refresh) revalidateTag("late");
                 throw value;
               },
             },
@@ -1229,8 +1245,11 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
       await reader.read();
       const mainCancel = capture(reader.cancel("main"));
       const [copyOutcome, mainOutcome] = await Promise.all([copyCancel, mainCancel]);
-      expect(copyOutcome).toEqual({ ok: false, error: value });
-      expect(mainOutcome).toEqual({ ok: false, error: value });
+      expect(copyOutcome.ok).toBe(false);
+      expect(mainOutcome.ok).toBe(false);
+      if (!copyOutcome.ok) expect(copyOutcome.error).toBe(value);
+      if (!mainOutcome.ok) expect(mainOutcome.error).toBe(value);
+      if (refresh) expect(await inner.get("entry")).toBeNull();
     },
   );
 
@@ -1288,7 +1307,7 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
   });
 
   it("keeps async cancel error results independent of cache speed", async () => {
-    const results: boolean[] = [];
+    const results: Array<{ ok: boolean; error: unknown }> = [];
     for (const slowCache of [false, true]) {
       const harness = makeHarness();
       const recorded = makeRecorded();
@@ -1329,10 +1348,14 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
         await turns(8);
         errorGate.resolve();
       }
-      results.push((await outcome).ok);
+      const settled = await outcome;
+      results.push({ ok: settled.ok, error: settled.ok ? undefined : settled.error });
       await turns(6);
     }
-    expect(results).toEqual([true, true]);
+    expect(results[0].ok).toBe(false);
+    expect(results[1].ok).toBe(false);
+    expect(String(results[0].error)).toContain("async cancel failed");
+    expect(String(results[1].error)).toContain("async cancel failed");
   });
 
   it("drains a late tag when a cacheable stream falls back at the capture limit", async () => {
@@ -1502,15 +1525,17 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     expect(recorded.cdnCalls).toEqual([["late"]]);
   });
 
-  it("does not wait forever for a source cancel that never settles", async () => {
+  it("lets close, refresh and after finish while the source cancel stays pending", async () => {
     const harness = makeHarness();
     const recorded = makeRecorded();
-    const controls = new Map<string, TagControl>();
+    const dataGate = deferred();
+    const cancelStarted = deferred();
+    const afterDone = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
     const inner = installCache(recorded, controls, {
       expectedContext: harness.ctx.executionContext,
     });
     await seedTaggedEntry(inner, "entry", "late");
-    const cancelStarted = deferred();
     const raw = await executeOnly(
       harness,
       () =>
@@ -1522,6 +1547,12 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
               },
               async cancel() {
                 cancelStarted.resolve();
+                revalidateTag("late");
+                after(async () => {
+                  recorded.afterRan += 1;
+                  await inner.get("entry");
+                  afterDone.resolve();
+                });
                 await new Promise(() => {});
               },
             },
@@ -1532,12 +1563,22 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     const response = closeAfterResponseWithBody(raw, harness.ctx);
     const reader = response.body!.getReader();
     await reader.read();
-    const cancelled = capture(reader.cancel("never"));
+    let settled = false;
+    const cancelled = capture(reader.cancel("never")).then((result) => {
+      settled = true;
+      return result;
+    });
+    void cancelled;
     await cancelStarted.promise;
-    const outcome = await Promise.race([cancelled, turns(30).then(() => "timeout" as const)]);
-    expect(outcome).not.toBe("timeout");
-    if (outcome !== "timeout") expect(outcome.ok).toBe(true);
+    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    expect(settled).toBe(false);
+    dataGate.resolve();
     await closeAfterResponse(harness.ctx);
+    await afterDone.promise;
+    await turns(4);
+    expect(recorded.afterRan).toBe(1);
+    expect(await inner.get("entry")).toBeNull();
+    expect(settled).toBe(false);
   });
 
   it("preserves a synchronous source cancel error before closing", async () => {

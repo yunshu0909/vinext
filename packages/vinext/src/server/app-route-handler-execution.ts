@@ -189,8 +189,6 @@ function deferRouteHandlerBodyClose(
 
   const reader = response.body.getReader();
   let cancelStarted = false;
-  let cancelFailed = false;
-  let cancelError: unknown;
   let finishPromise: Promise<void> | undefined;
   let resolveGate!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -204,10 +202,6 @@ function deferRouteHandlerBodyClose(
 
   const finish = (): Promise<void> => {
     finishPromise ??= (async () => {
-      // Let a synchronous source-cancel rejection land before this close
-      // decides whether the cancel succeeded. This is a microtask ordering
-      // guarantee, not a timeout or a guessed number of turns.
-      await Promise.resolve();
       try {
         try {
           reader.releaseLock();
@@ -267,24 +261,23 @@ function deferRouteHandlerBodyClose(
   // A cancel is an external promise we must not make request close wait for.
   // The synchronous part of the callback (and anything it queues) is covered
   // by finish(); work added later is drained by this background continuation.
-  const startCancel = (reason: unknown): void => {
+  const startCancel = (reason: unknown): Promise<void> => {
     const cancellation = runWithRequestContext(requestContext, () => reader.cancel(reason));
     void cancellation.then(
       () => drainLate(),
       (error) => {
-        cancelFailed = true;
-        cancelError = error;
         console.error("[vinext] response stream cancel failed:", error);
         return drainLate();
       },
     );
+    return cancellation;
   };
 
   requestContext.afterContext.streamCloseDiscard = () => {
     if (cancelStarted) return finish();
     cancelStarted = true;
     markStarted();
-    startCancel("response discarded");
+    void startCancel("response discarded");
     return finish();
   };
 
@@ -313,23 +306,17 @@ function deferRouteHandlerBodyClose(
         if (cancelStarted || finishPromise) {
           cancelStarted = true;
           await finish();
-          if (cancelFailed) throw cancelError;
           return;
         }
         cancelStarted = true;
         markStarted();
-        startCancel(reason);
-        // Classify an error observable at the cancel start, before any cache
-        // work can delay the decision. This fixed cancellation-notification
-        // window is validated by the sync-rejection tests and does not depend
-        // on cache speed. Later rejections are logged by startCancel and never
-        // change the cancel result.
-        await Promise.resolve();
-        await Promise.resolve();
-        const immediateFailed = cancelFailed;
-        const immediateError = cancelError;
+        const cancellation = startCancel(reason);
+        // Request close and after() depend only on finish(), never on the
+        // source cancellation promise. The caller of cancel() waits for both
+        // the queued refresh work and the source outcome, so a clone branch
+        // can still surface its original cancellation error.
         await finish();
-        if (immediateFailed) throw immediateError;
+        await cancellation;
       },
     },
     { highWaterMark: 0 },
@@ -739,7 +726,7 @@ async function executeAppRouteHandlerImpl(
           isHead: options.isAutoHead,
           discardBody(body) {
             const discarded = deferRouteHandlerBodyClose(new Response(body), requestContext);
-            void discarded.body?.cancel("auto HEAD").catch((error) => {
+            void discarded.body?.cancel().catch((error) => {
               console.error("[vinext] auto HEAD body cleanup failed:", error);
             });
           },

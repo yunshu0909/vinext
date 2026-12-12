@@ -1085,6 +1085,75 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     expect(await inner.get("entry")).toBeNull();
   }, 30_000);
 
+  it.each([undefined, null, 0, false, ""])(
+    "forwards a falsy synchronous cancel rejection (%p, no refresh)",
+    async (value) => {
+      const harness = makeHarness();
+      const recorded = makeRecorded();
+      const controls = new Map<string, TagControl>();
+      installCache(recorded, controls);
+      const raw = await executeOnly(
+        harness,
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>(
+              {
+                start(controller) {
+                  controller.enqueue(encoder.encode("first"));
+                },
+                cancel() {
+                  throw value;
+                },
+              },
+              { highWaterMark: 0 },
+            ),
+          ),
+      );
+      const response = closeAfterResponseWithBody(raw, harness.ctx);
+      const reader = response.body!.getReader();
+      await reader.read();
+      const outcome = await capture(reader.cancel("disconnect"));
+      expect(outcome).toEqual({ ok: false, error: value });
+    },
+  );
+
+  it.each([undefined, null, 0, false, ""])(
+    "forwards a falsy synchronous cancel rejection (%p, with refresh)",
+    async (value) => {
+      const harness = makeHarness();
+      const recorded = makeRecorded();
+      const controls = new Map<string, TagControl>();
+      const inner = installCache(recorded, controls, {
+        expectedContext: harness.ctx.executionContext,
+      });
+      await seedTaggedEntry(inner, "entry", "late");
+      const raw = await executeOnly(
+        harness,
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>(
+              {
+                start(controller) {
+                  controller.enqueue(encoder.encode("first"));
+                },
+                cancel() {
+                  revalidateTag("late");
+                  throw value;
+                },
+              },
+              { highWaterMark: 0 },
+            ),
+          ),
+      );
+      const response = closeAfterResponseWithBody(raw, harness.ctx);
+      const reader = response.body!.getReader();
+      await reader.read();
+      const outcome = await capture(reader.cancel("disconnect"));
+      expect(outcome).toEqual({ ok: false, error: value });
+      expect(await inner.get("entry")).toBeNull();
+    },
+  );
+
   it("delivers auto HEAD only after both queued cache layers settle", async () => {
     const harness = makeHarness();
     const recorded = makeRecorded();
@@ -1133,7 +1202,8 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
     const response = await head;
     expect(response.body).toBeNull();
     expect(response.status).toBe(200);
-    expect(await inner.get("entry")).toBeNull();
+    // A second real request through the execution entry, not a direct cache get.
+    expect(await readEntryAfterResponse()).toEqual({ hasEntry: false });
     expect(recorded.cdnCalls).toEqual([["late"]]);
   });
 

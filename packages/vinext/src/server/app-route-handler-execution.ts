@@ -202,21 +202,6 @@ function deferRouteHandlerBodyClose(
 
   const finish = (): Promise<void> => {
     finishPromise ??= (async () => {
-      // A cancel owns the close through this one shared finishPromise. Let
-      // the current task's finite abort/cancel Promise chain register its work
-      // before the final queue check. Normal EOF and error paths take no
-      // timer. Future I/O work remains outside the close guarantee.
-      if (cancelStarted) {
-        // Cancel: the abort listener's finite Promise chain may still be
-        // running. Give the current task a chance to finish registering it.
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      } else {
-        // Normal EOF and error cleanup: let the producer's closing continuation
-        // (for example a `finally` that revalidates after controller.close())
-        // finish before the queue is declared empty. No timer is added here.
-        await Promise.resolve();
-        await Promise.resolve();
-      }
       try {
         try {
           reader.releaseLock();
@@ -228,22 +213,43 @@ function deferRouteHandlerBodyClose(
         } catch (error) {
           console.error("[vinext] fetch dedupe cleanup failed at response close:", error);
         }
-        if (
-          requestContext.pendingRevalidations.size > 0 ||
-          requestContext.pendingCdnTagInvalidations.length > 0
-        ) {
-          try {
-            await runWithRequestContext(requestContext, () =>
-              _drainPendingRevalidations(requestContext),
-            );
-          } catch (error) {
-            console.error("[vinext] cache revalidation failed at response close:", error);
+
+        // One task boundary for every stream close path. A cancel's abort
+        // listener, a normal producer's closing `finally`, or an error cleanup
+        // may still be running its finite Promise chain when pull() sees done.
+        // Let that chain register before the queue is declared empty. This is a
+        // task boundary, not a delay or a per-chunk wait; non-stream and
+        // fully-buffered responses never enter finish().
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+        const drainIfPending = (): Promise<void> | undefined => {
+          if (
+            requestContext.pendingRevalidations.size === 0 &&
+            requestContext.pendingCdnTagInvalidations.length === 0
+          ) {
+            return undefined;
           }
-        }
-        try {
-          await onFinished?.();
-        } catch (error) {
-          console.error("[vinext] response close cleanup failed:", error);
+          return runWithRequestContext(requestContext, () =>
+            _drainPendingRevalidations(requestContext),
+          ).catch((error) => {
+            console.error("[vinext] cache revalidation failed at response close:", error);
+          });
+        };
+
+        // Drain, run lifecycle cleanup, then recheck in the same close flow.
+        // Work that lands while an async cleanup is running joins this drain
+        // instead of racing the gate release.
+        while (true) {
+          const draining = drainIfPending();
+          if (draining) await draining;
+          if (onFinished) {
+            try {
+              await onFinished();
+            } catch (error) {
+              console.error("[vinext] response close cleanup failed:", error);
+            }
+          }
+          if (!drainIfPending()) break;
         }
       } finally {
         resolveGate();

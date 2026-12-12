@@ -236,20 +236,22 @@ function deferRouteHandlerBodyClose(
           });
         };
 
-        // Drain, run lifecycle cleanup, then recheck in the same close flow.
-        // Work that lands while an async cleanup is running joins this drain
-        // instead of racing the gate release.
-        while (true) {
-          const draining = drainIfPending();
-          if (draining) await draining;
-          if (onFinished) {
-            try {
-              await onFinished();
-            } catch (error) {
-              console.error("[vinext] response close cleanup failed:", error);
-            }
+        // Start the first drain and let it finish. onFinished runs exactly
+        // once, then every drain started by the recheck is awaited before the
+        // gate is released. No check helper starts work and is then discarded.
+        const firstDrain = drainIfPending();
+        if (firstDrain) await firstDrain;
+        if (onFinished) {
+          try {
+            await onFinished();
+          } catch (error) {
+            console.error("[vinext] response close cleanup failed:", error);
           }
-          if (!drainIfPending()) break;
+        }
+        for (;;) {
+          const pending = drainIfPending();
+          if (!pending) break;
+          await pending;
         }
       } finally {
         resolveGate();

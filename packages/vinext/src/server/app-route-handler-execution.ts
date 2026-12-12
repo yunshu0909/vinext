@@ -761,7 +761,12 @@ async function executeAppRouteHandlerImpl(
           discardBody(body) {
             const discarded = deferRouteHandlerBodyClose(new Response(body), requestContext);
             void discarded.body?.cancel().catch((error) => {
-              console.error("[vinext] HEAD body cleanup failed:", error);
+              // deferRouteHandlerBodyClose owns the stream and logs its own
+              // source-cancel failure. Log only when it returned no wrapper
+              // (for example a fully-buffered body with no stream close gate).
+              if (!requestContext.afterContext.streamCloseGate) {
+                console.error("[vinext] HEAD body cleanup failed:", error);
+              }
             });
           },
         }),

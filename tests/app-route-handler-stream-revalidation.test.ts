@@ -1185,7 +1185,14 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
             controller.signal.addEventListener("abort", () => resolve(), { once: true });
           });
           const moreData = deferred();
-          void (useRace ? Promise.race([stopped, moreData.promise]) : stopped).then(() => {
+          const stopOrData = useRace
+            ? Promise.race([
+                stopped.then(() => ({ kind: "stop" as const })),
+                moreData.promise.then(() => ({ kind: "data" as const })),
+              ])
+            : stopped.then(() => ({ kind: "stop" as const }));
+          void stopOrData.then((event) => {
+            if (event.kind !== "stop") return;
             revalidateTag("late");
             beforeClose = !harness.ctx.afterContext.responseClosed;
           });
@@ -1232,6 +1239,84 @@ describe("Route Handler revalidations queued during a streamed response (#4162)"
       await done;
       await turns(10);
       expect(readOld).toBe(false);
+      expect(afterRan).toBe(true);
+      expect(await readEntryAfterResponse()).toEqual({ hasEntry: false });
+    },
+  );
+
+  it.each([
+    [false, 64],
+    [true, 64],
+    [false, 1024],
+    [true, 1024],
+  ])(
+    "drains a deep Promise chain after abort before close (HEAD=%s, depth=%i)",
+    async (isHead, depth) => {
+      const harness = makeHarness();
+      const recorded = makeRecorded();
+      const dataGate = deferred();
+      const cdnGate = deferred();
+      const controls = new Map([["late", { gate: dataGate.promise }]]);
+      const inner = installCache(recorded, controls, {
+        cdnGate: cdnGate.promise,
+        expectedContext: harness.ctx.executionContext,
+      });
+      await seedTaggedEntry(inner, "entry", "late");
+      expect(await readEntryAfterResponse()).toEqual({ hasEntry: true });
+      const controller = new AbortController();
+      let handed = false;
+      let afterRan = false;
+
+      const pending = executeOnly(
+        harness,
+        () => {
+          after(async () => {
+            afterRan = true;
+          });
+          const stopped = new Promise<void>((resolve) => {
+            controller.signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          let chained = stopped.then(() => undefined);
+          for (let i = 0; i < depth; i++) chained = chained.then(() => undefined);
+          void chained.then(() => {
+            revalidateTag("late");
+          });
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(encoder.encode("first"));
+              },
+              cancel() {
+                controller.abort();
+              },
+            }),
+          );
+        },
+        isHead ? { isAutoHead: true, method: "HEAD" } : {},
+      );
+      let done: Promise<void>;
+      if (isHead) {
+        done = pending.then(async (response) => {
+          expect(response.body).toBeNull();
+          handed = true;
+          await closeAfterResponse(harness.ctx);
+        });
+      } else {
+        const response = closeAfterResponseWithBody(await pending, harness.ctx);
+        const reader = response.body!.getReader();
+        await reader.read();
+        done = capture(reader.cancel("client")).then(() => {
+          handed = true;
+        });
+      }
+      await turns(4);
+      expect({ handed, afterRan }).toEqual({ handed: false, afterRan: false });
+      dataGate.resolve();
+      await turns(4);
+      expect({ handed, afterRan }).toEqual({ handed: false, afterRan: false });
+      cdnGate.resolve();
+      await done;
+      await turns(4);
       expect(afterRan).toBe(true);
       expect(await readEntryAfterResponse()).toEqual({ hasEntry: false });
     },

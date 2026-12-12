@@ -1,0 +1,1023 @@
+/**
+ * Issue #4162: revalidations a Route Handler queues after it has already
+ * returned a streaming Response must still be flushed before the response is
+ * considered closed, and after() callbacks must observe the flushed state.
+ *
+ * The late calls go through the public next/cache API from the stream's own
+ * async continuation (start, pull or cancel). Nothing here calls the internal
+ * queue or drain helpers, and no request state is written directly. The only
+ * white-box observation is reading queue sizes to prove two requests do not
+ * mix.
+ */
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { executeAppRouteHandler } from "../packages/vinext/src/server/app-route-handler-execution.js";
+import { setHeadersAccessPhase, setHeadersContext } from "../packages/vinext/src/shims/headers.js";
+import {
+  MemoryCacheHandler,
+  getDataCacheHandler,
+  setDataCacheHandler,
+} from "../packages/vinext/src/shims/cache-handler.js";
+import {
+  DefaultCdnCacheAdapter,
+  getCdnCacheAdapter,
+  setCdnCacheAdapter,
+} from "../packages/vinext/src/shims/cdn-cache.js";
+import {
+  closeAfterResponse,
+  closeAfterResponseWithBody,
+  createRequestContext,
+  getRequestContext,
+  isInsideUnifiedScope,
+  runWithRequestContext,
+  type UnifiedRequestContext,
+} from "../packages/vinext/src/shims/unified-request-context.js";
+import { getRequestExecutionContext } from "../packages/vinext/src/shims/request-context.js";
+import { after } from "../packages/vinext/src/shims/server.js";
+import { revalidateTag } from "../packages/vinext/src/shims/cache.js";
+import type { FetchDedupeEntry } from "../packages/vinext/src/shims/fetch-cache-state.js";
+
+const encoder = new TextEncoder();
+const gates: Array<{ promise: Promise<void>; resolve: () => void }> = [];
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  gates.push({ promise, resolve });
+  return { promise, resolve };
+}
+
+/** Cross a few macrotask turns without depending on wall-clock time. */
+type Captured<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+/** Attach a rejection handler at the moment the operation starts. */
+function capture<T>(promise: Promise<T>): Promise<Captured<T>> {
+  return promise.then(
+    (value) => ({ ok: true as const, value }),
+    (error) => ({ ok: false as const, error }),
+  );
+}
+
+async function turns(count = 6): Promise<void> {
+  for (let i = 0; i < count; i++) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+}
+
+async function waitForCondition(predicate: () => boolean, maxTurns: number): Promise<boolean> {
+  for (let i = 0; i < maxTurns; i++) {
+    if (predicate()) return true;
+    await turns(1);
+  }
+  return predicate();
+}
+
+type TagControl = {
+  gate: Promise<void>;
+  fail?: boolean;
+};
+
+type Recorded = {
+  afterContextIsRequest: boolean;
+  afterEntry: unknown;
+  afterRan: number;
+  afterRanA: number;
+  afterRanB: number;
+  cdnCalls: string[][];
+  cdnContextIsRequest: boolean[];
+  dataCalls: string[];
+  events: string[];
+};
+
+let previousHandler: ReturnType<typeof getDataCacheHandler> | undefined;
+let previousAdapter: ReturnType<typeof getCdnCacheAdapter> | undefined;
+
+afterEach(async () => {
+  // Let work held by a failing assertion settle against the adapter it
+  // started with, so it cannot leak into the next test.
+  for (const gate of gates.splice(0)) gate.resolve();
+  await turns(8);
+  if (previousHandler) setDataCacheHandler(previousHandler);
+  if (previousAdapter) setCdnCacheAdapter(previousAdapter);
+});
+
+function makeRecorded(): Recorded {
+  return {
+    afterContextIsRequest: false,
+    afterEntry: undefined,
+    afterRan: 0,
+    afterRanA: 0,
+    afterRanB: 0,
+    cdnCalls: [],
+    cdnContextIsRequest: [],
+    dataCalls: [],
+    events: [],
+  };
+}
+
+/**
+ * One global cache handler for the whole test, dispatching per tag and
+ * keeping per-tag gates. Swapping the global handler mid-test would make an
+ * already-started request await the other request's gate.
+ */
+function installCache(
+  recorded: Recorded,
+  controls: Map<string, TagControl>,
+  options: { cdnFail?: boolean; cdnGate?: Promise<void>; expectedContext?: unknown } = {},
+) {
+  const inner = new MemoryCacheHandler();
+  previousHandler = getDataCacheHandler();
+  setDataCacheHandler({
+    get: inner.get.bind(inner),
+    set: inner.set.bind(inner),
+    async revalidateTag(tags, durations) {
+      const list = Array.isArray(tags) ? tags : [tags];
+      for (const tag of list) {
+        const control = controls.get(tag) ?? { gate: Promise.resolve() };
+        recorded.dataCalls.push(tag);
+        recorded.events.push(`data-start:${tag}`);
+        await control.gate;
+        if (control.fail) {
+          recorded.events.push(`data-fail:${tag}`);
+          throw new Error(`data invalidation failed for ${tag}`);
+        }
+        await inner.revalidateTag(tag, durations);
+        recorded.events.push(`data-end:${tag}`);
+      }
+    },
+  });
+  previousAdapter = getCdnCacheAdapter();
+  setCdnCacheAdapter(
+    Object.assign(new DefaultCdnCacheAdapter(), {
+      async revalidateTag(tags: string | string[]) {
+        const list = Array.isArray(tags) ? tags : [tags];
+        recorded.events.push(`cdn-start:${list.join(",")}`);
+        recorded.cdnContextIsRequest.push(getRequestExecutionContext() === options.expectedContext);
+        if (options.cdnGate) await options.cdnGate;
+        if (options.cdnFail) {
+          recorded.events.push("cdn-fail");
+          throw new Error("cdn purge failed");
+        }
+        recorded.cdnCalls.push(list);
+        recorded.events.push(`cdn-end:${list.join(",")}`);
+      },
+    }),
+  );
+  return inner;
+}
+
+type Harness = {
+  ctx: UnifiedRequestContext;
+  records: Promise<unknown>[];
+};
+
+function makeHarness(): Harness {
+  const records: Promise<unknown>[] = [];
+  const ctx = createRequestContext({
+    executionContext: {
+      waitUntil(promise: Promise<unknown>) {
+        records.push(promise);
+      },
+      passThroughOnException() {},
+    },
+    requestSignal: null,
+  });
+  return { ctx, records };
+}
+
+function options(
+  handlerFn: () => Response | Promise<Response>,
+  harness: Harness,
+): Parameters<typeof executeAppRouteHandler>[0] {
+  let dynamicUsage = false;
+  return {
+    buildPageCacheTags: (pathname, extra) => [pathname, ...extra],
+    cleanPathname: "/api/stream-revalidate",
+    // The App Router entry's real clear callback: clears headers/navigation.
+    clearRequestContext: () => setHeadersContext(null),
+    consumeDynamicUsage: () => {
+      const used = dynamicUsage;
+      dynamicUsage = false;
+      return used;
+    },
+    executionContext: harness.ctx.executionContext,
+    getAndClearPendingCookies: () => [],
+    getCollectedFetchTags: () => [],
+    getDraftModeCookieHeader: () => null,
+    handler: { dynamic: "force-dynamic", revalidate: 60 },
+    handlerFn,
+    isAutoHead: false,
+    isProduction: true,
+    isrRouteKey: (pathname) => "route:" + pathname,
+    async isrSet() {},
+    markDynamicUsage: () => {
+      dynamicUsage = true;
+    },
+    method: "GET",
+    middlewareContext: { headers: null, status: null },
+    params: null,
+    reportRequestError() {},
+    request: new Request("https://example.com/api/stream-revalidate"),
+    revalidateSeconds: 60,
+    routePattern: "/api/stream-revalidate",
+    setHeadersAccessPhase,
+  } as Parameters<typeof executeAppRouteHandler>[0];
+}
+
+/** Run the real execution chain; the caller wraps the body at the real scope. */
+function executeOnly(harness: Harness, handlerFn: () => Response | Promise<Response>) {
+  return runWithRequestContext(harness.ctx, () =>
+    executeAppRouteHandler(options(handlerFn, harness)),
+  );
+}
+
+async function seedTaggedEntry(inner: MemoryCacheHandler, key: string, tag: string): Promise<void> {
+  await inner.set(
+    key,
+    {
+      kind: "FETCH",
+      data: { headers: {}, body: key + "-v1", url: "https://example.test/" + key },
+      tags: [tag],
+      revalidate: 60,
+    },
+    { tags: [tag] },
+  );
+}
+
+async function readBody(response: Response): Promise<string> {
+  const reader = response.body!.getReader();
+  const chunks: string[] = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return chunks.join("");
+    chunks.push(new TextDecoder().decode(value));
+  }
+}
+
+/** A second, independent request that reads the shared data cache. */
+async function readEntryAfterResponse(): Promise<{ hasEntry: boolean }> {
+  const harness = makeHarness();
+  const response = await runWithRequestContext(harness.ctx, () =>
+    executeAppRouteHandler(
+      options(async () => {
+        const entry = await getDataCacheHandler().get("entry");
+        return Response.json({ hasEntry: entry !== null });
+      }, harness),
+    ),
+  );
+  return (await response.json()) as { hasEntry: boolean };
+}
+
+describe("Route Handler revalidations queued during a streamed response (#4162)", () => {
+  it("holds the response end and after() until late data + CDN work settles", async () => {
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const cdnGate = deferred();
+    const producerContinue = deferred();
+    const afterDone = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    const harness = makeHarness();
+    const inner = installCache(recorded, controls, {
+      cdnGate: cdnGate.promise,
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+
+    const raw = await executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(encoder.encode("first"));
+              await producerContinue.promise;
+              recorded.events.push("revalidate");
+              revalidateTag("late");
+              after(async () => {
+                recorded.afterRan += 1;
+                recorded.afterContextIsRequest =
+                  isInsideUnifiedScope() && getRequestContext() === harness.ctx;
+                recorded.events.push("after");
+                recorded.afterEntry = await inner.get("entry");
+                afterDone.resolve();
+              });
+              controller.enqueue(encoder.encode("second"));
+              controller.close();
+            },
+          }),
+        ),
+    );
+    // The real entry wraps the response after the request scope returns.
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    const reader = response.body!.getReader();
+    const first = await reader.read();
+    recorded.events.push("first-read");
+    expect(new TextDecoder().decode(first.value)).toBe("first");
+    producerContinue.resolve();
+    await waitForCondition(() => recorded.dataCalls.length === 1, 50);
+
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("second");
+    let doneSettled = false;
+    const doneRead = reader.read().then((result) => {
+      doneSettled = true;
+      return result;
+    });
+    await turns(3);
+
+    // The response must not appear ended while both caches still run.
+    expect(doneSettled).toBe(false);
+    expect(recorded.afterRan).toBe(0);
+    // At this point a read still sees the old entry...
+    expect(await inner.get("entry")).not.toBeNull();
+
+    dataGate.resolve();
+    await waitForCondition(() => recorded.events.includes("cdn-start:late"), 50);
+    // ...data invalidation ended, but the CDN purge and after() are still held.
+    expect(await inner.get("entry")).toBeNull();
+    expect(recorded.afterRan).toBe(0);
+    cdnGate.resolve();
+    const done = await doneRead;
+    expect(done.done).toBe(true);
+    await afterDone.promise;
+
+    const readAfterEnd = await readEntryAfterResponse();
+    expect(readAfterEnd.hasEntry).toBe(false);
+
+    expect(recorded.afterContextIsRequest).toBe(true);
+    expect(recorded.afterEntry).toBeNull();
+    expect(await inner.get("entry")).toBeNull();
+    expect(recorded.dataCalls).toEqual(["late"]);
+    expect(recorded.cdnCalls).toEqual([["late"]]);
+    expect(recorded.cdnContextIsRequest).toEqual([true]);
+    expect(recorded.events.indexOf("first-read")).toBeLessThan(
+      recorded.events.indexOf("revalidate"),
+    );
+    expect(recorded.events.indexOf("data-end:late")).toBeLessThan(
+      recorded.events.indexOf("cdn-start:late"),
+    );
+    expect(recorded.events.indexOf("cdn-end:late")).toBeLessThan(recorded.events.indexOf("after"));
+    // One waitUntil for the invalidate+purge promise, one for after().
+    expect(harness.records).toHaveLength(2);
+    expect(harness.records[0]).not.toBe(harness.records[1]);
+    await Promise.all(harness.records);
+  });
+
+  it("control: an early revalidateTag is drained before the response returns", async () => {
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const cdnGate = deferred();
+    const afterDone = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    const harness = makeHarness();
+    const inner = installCache(recorded, controls, {
+      cdnGate: cdnGate.promise,
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+
+    const pending = executeOnly(harness, () => {
+      revalidateTag("late");
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            after(async () => {
+              recorded.afterRan += 1;
+              recorded.afterContextIsRequest =
+                isInsideUnifiedScope() && getRequestContext() === harness.ctx;
+              recorded.afterEntry = await inner.get("entry");
+              afterDone.resolve();
+            });
+            controller.enqueue(encoder.encode("done"));
+            controller.close();
+          },
+        }),
+      );
+    });
+    await waitForCondition(() => recorded.dataCalls.length === 1, 50);
+    dataGate.resolve();
+    await waitForCondition(() => recorded.events.includes("cdn-start:late"), 50);
+    cdnGate.resolve();
+    const raw = await pending;
+    expect(await inner.get("entry")).toBeNull();
+
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    expect(await readBody(response)).toBe("done");
+    await afterDone.promise;
+    expect(recorded.afterContextIsRequest).toBe(true);
+    expect(recorded.afterEntry).toBeNull();
+    expect(recorded.cdnCalls).toEqual([["late"]]);
+    expect(recorded.cdnContextIsRequest).toEqual([true]);
+  });
+
+  it("control: no revalidation leaves the tagged entry and the adapter untouched", async () => {
+    const recorded = makeRecorded();
+    const controls = new Map<string, TagControl>();
+    const harness = makeHarness();
+    const inner = installCache(recorded, controls);
+    await seedTaggedEntry(inner, "entry", "late");
+
+    const raw = await executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode("only"));
+              controller.close();
+            },
+          }),
+        ),
+    );
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    expect(await readBody(response)).toBe("only");
+    expect(await inner.get("entry")).not.toBeNull();
+    expect(recorded.cdnCalls).toEqual([]);
+    expect(recorded.dataCalls).toEqual([]);
+    expect(harness.records).toHaveLength(0);
+  });
+
+  it("drains the explicit context while another request is the ambient ALS", async () => {
+    const recorded = makeRecorded();
+    const gateA = deferred();
+    const gateB = deferred();
+    const cdnGateA = deferred();
+    const cdnGateB = deferred();
+    const continueA = deferred();
+    const continueB = deferred();
+    const afterA = deferred();
+    const afterB = deferred();
+    const controls = new Map([
+      ["tagA", { gate: gateA.promise }],
+      ["tagB", { gate: gateB.promise }],
+    ]);
+    const harnessA = makeHarness();
+    const harnessB = makeHarness();
+    // One handler, two tags, two gates: no global swap mid-request.
+    const inner = installCache(recorded, controls, {
+      expectedContext: harnessA.ctx.executionContext,
+    });
+    // CDN calls need per-request gates; the adapter records the context it saw.
+    let cdnPhase: "A" | "B" = "A";
+    setCdnCacheAdapter(
+      Object.assign(new DefaultCdnCacheAdapter(), {
+        async revalidateTag(tags: string | string[]) {
+          const list = Array.isArray(tags) ? tags : [tags];
+          const phase = cdnPhase;
+          recorded.events.push(`cdn-start:${phase}:${list.join(",")}`);
+          recorded.cdnContextIsRequest.push(
+            getRequestExecutionContext() ===
+              (phase === "A" ? harnessA.ctx.executionContext : harnessB.ctx.executionContext),
+          );
+          await (phase === "A" ? cdnGateA.promise : cdnGateB.promise);
+          recorded.cdnCalls.push(list);
+          recorded.events.push(`cdn-end:${phase}:${list.join(",")}`);
+        },
+      }),
+    );
+    await seedTaggedEntry(inner, "entryA", "tagA");
+    await seedTaggedEntry(inner, "entryB", "tagB");
+
+    const rawA = await executeOnly(
+      harnessA,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(encoder.encode("A-first"));
+              await continueA.promise;
+              revalidateTag("tagA");
+              after(async () => {
+                recorded.afterRanA += 1;
+                recorded.afterContextIsRequest =
+                  isInsideUnifiedScope() && getRequestContext() === harnessA.ctx;
+                recorded.afterEntry = await inner.get("entryA");
+                afterA.resolve();
+              });
+              controller.enqueue(encoder.encode("A-second"));
+              controller.close();
+            },
+          }),
+        ),
+    );
+    const responseA = closeAfterResponseWithBody(rawA, harnessA.ctx);
+
+    const rawB = await executeOnly(
+      harnessB,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(encoder.encode("B-first"));
+              await continueB.promise;
+              revalidateTag("tagB");
+              after(async () => {
+                recorded.afterRanB += 1;
+                recorded.afterEntry = await inner.get("entryB");
+                afterB.resolve();
+              });
+              controller.enqueue(encoder.encode("B-second"));
+              controller.close();
+            },
+          }),
+        ),
+    );
+    const responseB = closeAfterResponseWithBody(rawB, harnessB.ctx);
+
+    const readerA = responseA.body!.getReader();
+    await readerA.read();
+    continueA.resolve();
+    await waitForCondition(() => recorded.dataCalls.includes("tagA"), 50);
+
+    const readerB = responseB.body!.getReader();
+    await readerB.read();
+    continueB.resolve();
+    await waitForCondition(() => recorded.dataCalls.includes("tagB"), 50);
+    expect(harnessA.ctx.pendingRevalidations.size).toBe(1);
+    expect(harnessB.ctx.pendingRevalidations.size).toBe(1);
+
+    // Drive A's body to its end first: the wrapper's drain starts there and
+    // the response's done is held until the invalidation finishes.
+    await readerA.read(); // A-second
+    const doneA = readerA.read();
+    // Close A while B's context is the ambient one and B has a live queue.
+    const closeA = runWithRequestContext(harnessB.ctx, () => closeAfterResponse(harnessA.ctx));
+    await waitForCondition(() => harnessA.ctx.pendingRevalidations.size === 0, 50);
+    expect(harnessA.ctx.pendingRevalidations.size).toBe(0);
+    expect(harnessB.ctx.pendingRevalidations.size).toBe(1);
+    expect(recorded.afterRan).toBe(0);
+
+    gateA.resolve();
+    await waitForCondition(() => recorded.events.includes("cdn-start:A:tagA"), 50);
+    cdnGateA.resolve();
+    await doneA;
+    await closeA;
+    await afterA.promise;
+    expect(recorded.afterContextIsRequest).toBe(true);
+    expect(recorded.afterEntry).toBeNull();
+    expect(await inner.get("entryA")).toBeNull();
+    expect(await inner.get("entryB")).not.toBeNull();
+    expect(recorded.afterRanA).toBe(1);
+    expect(recorded.afterRanB).toBe(0);
+
+    expect(harnessB.ctx.pendingRevalidations.size).toBe(1);
+    cdnPhase = "B";
+    gateB.resolve();
+    await waitForCondition(() => recorded.events.includes("cdn-start:B:tagB"), 50);
+    cdnGateB.resolve();
+    await readerB.read();
+    await readerB.read();
+    await afterB.promise;
+    expect(recorded.afterEntry).toBeNull();
+    expect(await inner.get("entryB")).toBeNull();
+    expect(recorded.afterRanA).toBe(1);
+    expect(recorded.afterRanB).toBe(1);
+  });
+
+  it("does not start after() registered while the close drain is waiting", async () => {
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const producerContinue = deferred();
+    const lateAfterDone = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    const harness = makeHarness();
+    const inner = installCache(recorded, controls, {
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+
+    const raw = await executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(encoder.encode("first"));
+              await producerContinue.promise;
+              revalidateTag("late");
+              controller.enqueue(encoder.encode("second"));
+              controller.close();
+            },
+          }),
+        ),
+    );
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    const reader = response.body!.getReader();
+    await reader.read();
+    producerContinue.resolve();
+    await reader.read();
+    const doneRead = reader.read();
+    await waitForCondition(() => harness.ctx.pendingRevalidations.size === 0, 50);
+
+    // responseClosed is still false: a callback registered now is queued.
+    await runWithRequestContext(harness.ctx, () => {
+      after(() => {
+        recorded.afterRan += 1;
+        lateAfterDone.resolve();
+      });
+    });
+    await turns(2);
+    expect(recorded.afterRan).toBe(0);
+
+    dataGate.resolve();
+    await doneRead;
+    await lateAfterDone.promise;
+    expect(recorded.afterRan).toBe(1);
+  });
+
+  it("re-entrant close starts callbacks once and settles every caller", async () => {
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const producerContinue = deferred();
+    const afterDone = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    const harness = makeHarness();
+    const inner = installCache(recorded, controls, {
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+
+    const raw = await executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(encoder.encode("first"));
+              await producerContinue.promise;
+              revalidateTag("late");
+              after(() => {
+                recorded.afterRan += 1;
+                afterDone.resolve();
+              });
+              controller.enqueue(encoder.encode("second"));
+              controller.close();
+            },
+          }),
+        ),
+    );
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    const reader = response.body!.getReader();
+    await reader.read();
+    producerContinue.resolve();
+    await reader.read();
+    const doneRead = reader.read();
+
+    const first = closeAfterResponse(harness.ctx);
+    const second = closeAfterResponse(harness.ctx);
+    dataGate.resolve();
+    await Promise.all([first, second, doneRead, afterDone.promise]);
+    await turns(2);
+    expect(recorded.afterRan).toBe(1);
+  });
+
+  it.each([{ mode: "cancel" as const }, { mode: "error" as const }])(
+    "$mode: after() waits for a revalidation queued by the source $mode",
+    async ({ mode }) => {
+      const recorded = makeRecorded();
+      const dataGate = deferred();
+      const cdnGate = deferred();
+      const producerContinue = deferred();
+      const producerHold = deferred();
+      const afterDone = deferred();
+      const controls = new Map([["late", { gate: dataGate.promise }]]);
+      const harness = makeHarness();
+      const inner = installCache(recorded, controls, {
+        cdnGate: cdnGate.promise,
+        expectedContext: harness.ctx.executionContext,
+      });
+      await seedTaggedEntry(inner, "entry", "late");
+
+      const lateWork = () => {
+        revalidateTag("late");
+        after(async () => {
+          recorded.afterRan += 1;
+          recorded.afterContextIsRequest =
+            isInsideUnifiedScope() && getRequestContext() === harness.ctx;
+          recorded.afterEntry = await inner.get("entry");
+          afterDone.resolve();
+        });
+      };
+
+      const raw = await executeOnly(
+        harness,
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              async start(controller) {
+                controller.enqueue(encoder.encode("first"));
+                if (mode === "cancel") {
+                  await producerHold.promise; // keep open until cancel
+                  return;
+                }
+                await producerContinue.promise;
+                lateWork();
+                controller.error(new Error("stream failed"));
+              },
+              cancel() {
+                if (mode === "cancel") lateWork();
+              },
+            }),
+          ),
+      );
+      const response = closeAfterResponseWithBody(raw, harness.ctx);
+      const reader = response.body!.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
+      const operation =
+        mode === "cancel" ? capture(reader.cancel("client gone")) : capture(reader.read());
+      if (mode === "error") producerContinue.resolve();
+
+      await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+      await turns(2);
+      expect(recorded.afterRan).toBe(0);
+
+      dataGate.resolve();
+      await waitForCondition(() => recorded.events.includes("cdn-start:late"), 50);
+      expect(recorded.afterRan).toBe(0);
+      cdnGate.resolve();
+
+      const outcome = await operation;
+      if (mode === "cancel") {
+        expect(outcome.ok).toBe(true);
+      } else {
+        expect(outcome.ok).toBe(false);
+        if (!outcome.ok) expect(String(outcome.error)).toContain("stream failed");
+      }
+      await afterDone.promise;
+      expect(recorded.afterContextIsRequest).toBe(true);
+      expect(recorded.afterEntry).toBeNull();
+      expect(await inner.get("entry")).toBeNull();
+      expect(recorded.cdnCalls).toEqual([["late"]]);
+      expect(recorded.cdnContextIsRequest).toEqual([true]);
+    },
+  );
+
+  it("releases fetch dedupe branches when the source stream ends, before the drain gate", async () => {
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const producerContinue = deferred();
+    const controls = new Map([["late", { gate: dataGate.promise }]]);
+    const harness = makeHarness();
+    const inner = installCache(recorded, controls, {
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+    const cancelSpy = vi.fn();
+    const branch = new Response(
+      new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelSpy();
+        },
+      }),
+    );
+    const dedupe: FetchDedupeEntry = {
+      key: "https://example.test/dedupe",
+      promise: Promise.resolve(new Response("dedupe")),
+      response: branch,
+      waiters: 0,
+    };
+    harness.ctx.afterContext.fetchDedupeMaps = new Set([
+      new Map([["https://example.test/dedupe", [dedupe]]]),
+    ]);
+
+    const raw = await executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(encoder.encode("first"));
+              await producerContinue.promise;
+              revalidateTag("late");
+              controller.enqueue(encoder.encode("second"));
+              controller.close();
+            },
+          }),
+        ),
+    );
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    const reader = response.body!.getReader();
+    await reader.read();
+    producerContinue.resolve();
+    await waitForCondition(() => recorded.dataCalls.includes("late"), 50);
+    await reader.read(); // second
+    const done = reader.read();
+    await turns(2);
+
+    // The unread fetch branch is released as soon as the source ends, while
+    // the invalidation drain is still waiting on its gate.
+    expect(harness.ctx.afterContext.fetchDedupeMaps).toBeNull();
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+
+    dataGate.resolve();
+    await done;
+  });
+
+  it("binds a user stream's pull() to the request context", async () => {
+    const recorded = makeRecorded();
+    const controls = new Map<string, TagControl>();
+    const afterDone = deferred();
+    const harness = makeHarness();
+    const inner = installCache(recorded, controls, {
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+
+    let pulls = 0;
+    const raw = await executeOnly(
+      harness,
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              pulls += 1;
+              if (pulls === 1) {
+                controller.enqueue(encoder.encode("first"));
+                return;
+              }
+              revalidateTag("late");
+              after(async () => {
+                recorded.afterRan += 1;
+                recorded.afterContextIsRequest =
+                  isInsideUnifiedScope() && getRequestContext() === harness.ctx;
+                recorded.afterEntry = await inner.get("entry");
+                afterDone.resolve();
+              });
+              controller.enqueue(encoder.encode("second"));
+              controller.close();
+            },
+          }),
+        ),
+    );
+    const response = closeAfterResponseWithBody(raw, harness.ctx);
+    const body = await capture(readBody(response));
+    expect(body.ok).toBe(true);
+    if (body.ok) expect(body.value).toBe("firstsecond");
+    await afterDone.promise;
+    expect(recorded.afterContextIsRequest).toBe(true);
+    expect(recorded.afterEntry).toBeNull();
+    expect(harness.records.length).toBe(2);
+  });
+
+  it("data failure: CDN purge is skipped, after() still runs once", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const recorded = makeRecorded();
+    const dataGate = deferred();
+    const producerContinue = deferred();
+    const afterDone = deferred();
+    const controls = new Map([["bad", { gate: dataGate.promise, fail: true }]]);
+    const harness = makeHarness();
+    const inner = installCache(recorded, controls, {
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "bad");
+
+    try {
+      const raw = await executeOnly(
+        harness,
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              async start(controller) {
+                controller.enqueue(encoder.encode("first"));
+                await producerContinue.promise;
+                revalidateTag("bad");
+                after(async () => {
+                  recorded.afterRan += 1;
+                  recorded.afterEntry = await inner.get("entry");
+                  afterDone.resolve();
+                });
+                controller.enqueue(encoder.encode("second"));
+                controller.close();
+              },
+            }),
+          ),
+      );
+      const response = closeAfterResponseWithBody(raw, harness.ctx);
+      const reader = response.body!.getReader();
+      await reader.read();
+      producerContinue.resolve();
+      await waitForCondition(() => recorded.dataCalls.includes("bad"), 50);
+      await reader.read(); // second
+      const done = reader.read();
+      dataGate.resolve();
+      await done;
+      await afterDone.promise;
+      expect(recorded.afterRan).toBe(1);
+      expect(recorded.afterEntry).not.toBeNull();
+      expect(await inner.get("entry")).not.toBeNull();
+      expect(recorded.cdnCalls).toEqual([]);
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+      for (const gate of gates.splice(0)) gate.resolve();
+    }
+  });
+
+  it("partial data failure: only the successful tag reaches the CDN adapter", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const recorded = makeRecorded();
+    const goodGate = deferred();
+    const badGate = deferred();
+    const producerContinue = deferred();
+    const afterDone = deferred();
+    const controls = new Map([
+      ["good", { gate: goodGate.promise }],
+      ["bad", { gate: badGate.promise, fail: true }],
+    ]);
+    const harness = makeHarness();
+    const inner = installCache(recorded, controls, {
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "goodEntry", "good");
+    await seedTaggedEntry(inner, "badEntry", "bad");
+
+    try {
+      const raw = await executeOnly(
+        harness,
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              async start(controller) {
+                controller.enqueue(encoder.encode("first"));
+                await producerContinue.promise;
+                revalidateTag("good");
+                revalidateTag("bad");
+                after(async () => {
+                  recorded.afterRan += 1;
+                  afterDone.resolve();
+                });
+                controller.enqueue(encoder.encode("second"));
+                controller.close();
+              },
+            }),
+          ),
+      );
+      const response = closeAfterResponseWithBody(raw, harness.ctx);
+      const reader = response.body!.getReader();
+      await reader.read();
+      producerContinue.resolve();
+      await waitForCondition(
+        () => recorded.dataCalls.includes("good") && recorded.dataCalls.includes("bad"),
+        50,
+      );
+      await reader.read(); // second
+      const done = reader.read();
+      goodGate.resolve();
+      badGate.resolve();
+      await done;
+      await afterDone.promise;
+      expect(await inner.get("goodEntry")).toBeNull();
+      expect(await inner.get("badEntry")).not.toBeNull();
+      expect(recorded.cdnCalls).toEqual([["good"]]);
+      expect(recorded.afterRan).toBe(1);
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+      for (const gate of gates.splice(0)) gate.resolve();
+    }
+  });
+
+  it("CDN failure is logged and does not block after()", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const recorded = makeRecorded();
+    const afterDone = deferred();
+    const controls = new Map<string, TagControl>();
+    const harness = makeHarness();
+    const inner = installCache(recorded, controls, {
+      cdnFail: true,
+      expectedContext: harness.ctx.executionContext,
+    });
+    await seedTaggedEntry(inner, "entry", "late");
+
+    try {
+      const raw = await executeOnly(
+        harness,
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                revalidateTag("late");
+                after(async () => {
+                  recorded.afterRan += 1;
+                  recorded.afterEntry = await inner.get("entry");
+                  afterDone.resolve();
+                });
+                controller.enqueue(encoder.encode("body"));
+                controller.close();
+              },
+            }),
+          ),
+      );
+      const response = closeAfterResponseWithBody(raw, harness.ctx);
+      expect(await readBody(response)).toBe("body");
+      await afterDone.promise;
+      expect(recorded.afterRan).toBe(1);
+      expect(recorded.afterEntry).toBeNull();
+      expect(await inner.get("entry")).toBeNull();
+      expect(errorSpy).toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+});
